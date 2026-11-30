@@ -1,7 +1,8 @@
-import React from 'react';
+import React, { useEffect, useRef, useSyncExternalStore } from 'react';
 import { Heart, Clock, Zap, Lightbulb, RotateCcw, Pause, Play, ZoomIn, ZoomOut, Trophy, AlertTriangle, Bomb, Snowflake, Menu, Tv, Compass } from 'lucide-react';
 import { BombType } from '../types/game';
-import { BOMB_CONFIGS, COMBO_WINDOW_MS } from '../services/bombEngine';
+import { BOMB_CONFIGS, COMBO_WINDOW_MS, getComboRemainingMs } from '../services/bombEngine';
+import { getStageClockSnapshot, subscribeStageClock } from '../services/stageClockStore';
 import { BombArtwork } from './BombArtwork';
 
 export interface BombSecuredNotice {
@@ -16,10 +17,8 @@ interface HUDProps {
   maxLives: number;
   arrowsRemaining: number;
   totalArrows: number;
-  elapsedSec: number;
-  timeLeft: number;
   totalStageTime: number;
-  parTimeSec: number;
+  timeAlertLevel: 'normal' | 'warning' | 'critical';
   score: number;
   coins: number;
   isCoinBouncing?: boolean;
@@ -31,7 +30,9 @@ interface HUDProps {
   rainbowModeActive?: boolean;
   blockedNotice?: string | null;
   combo: number;
-  comboRemainingMs: number;
+  comboLastClearMs: number | null;
+  getPlayClockMs: () => number;
+  isPausedOrModal: boolean;
   awardedMilestones?: number[];
   activeBombCarriersCount?: number;
   hintsRemaining: number;
@@ -53,13 +54,243 @@ interface HUDProps {
   onOpenAssist?: () => void;
 }
 
-export const HUD: React.FC<HUDProps> = ({
+const formatTimeMinutes = (sec: number) => {
+  const safe = Math.max(0, sec);
+  const mins = Math.floor(safe / 60);
+  const s = Math.floor(safe % 60);
+  return `${mins}:${s < 10 ? '0' : ''}${s}`;
+};
+
+const StageEmergencyBanner: React.FC<{ lives: number }> = ({ lives }) => {
+  const { timeLeft, totalStageTime } = useSyncExternalStore(
+    subscribeStageClock,
+    getStageClockSnapshot
+  );
+  const timeRatio = totalStageTime > 0 ? timeLeft / totalStageTime : 1;
+  const isTimeWarning = timeRatio <= 0.20 && timeLeft > 0;
+  const isTimeCritical = (timeRatio <= 0.10 || timeLeft <= 10) && timeLeft > 0;
+  const isLivesEmergency = lives === 1;
+
+  if (!isTimeWarning && !isLivesEmergency) return null;
+
+  return (
+    <div className={`flex items-center justify-between px-3 py-2 rounded-xl text-xs font-semibold transition-all duration-300 ${
+      isTimeCritical && isLivesEmergency
+        ? 'bg-rose-600 text-white border-2 border-rose-400 shadow-lg shadow-rose-600/30 animate-pulse'
+        : isTimeCritical
+        ? 'bg-rose-500/20 border border-rose-500 text-rose-700 dark:text-rose-300 animate-pulse shadow-md'
+        : isTimeWarning
+        ? 'bg-amber-500/15 border border-amber-500/40 text-amber-800 dark:text-amber-200 animate-pulse'
+        : 'bg-rose-500/15 border border-rose-500/30 text-rose-700 dark:text-rose-300 animate-pulse'
+    }`}>
+      <div className="flex items-center gap-2">
+        <AlertTriangle size={16} className={`shrink-0 ${
+          isTimeCritical ? 'text-rose-400 animate-bounce' : 'text-amber-500'
+        }`} />
+        <div>
+          {isTimeCritical && isLivesEmergency ? (
+            <span>CRITICAL DANGER: 1 Life Remaining &amp; Only {timeLeft.toFixed(1)}s Left!</span>
+          ) : isTimeCritical ? (
+            <span>CRITICAL TIME ALERT: Only {timeLeft.toFixed(1)}s Remaining! Clear open paths immediately!</span>
+          ) : isTimeWarning ? (
+            <span>EMERGENCY TIME WARNING: {timeLeft.toFixed(1)}s Remaining! Look for rapid exit angles.</span>
+          ) : (
+            <span>EMERGENCY WARNING: 1 Life Remaining! Scan carefully or trigger a Bomb Snake.</span>
+          )}
+        </div>
+      </div>
+      <span className="text-[10px] uppercase font-mono tracking-wider opacity-90 hidden sm:inline ml-2 whitespace-nowrap">
+        {isTimeCritical ? 'ACT NOW' : 'SCAN CAREFULLY'}
+      </span>
+    </div>
+  );
+};
+
+const StageCountdownBadge: React.FC<{ frostBonusActive: boolean }> = ({ frostBonusActive }) => {
+  const { timeLeft, totalStageTime } = useSyncExternalStore(
+    subscribeStageClock,
+    getStageClockSnapshot
+  );
+  const timeRatio = totalStageTime > 0 ? timeLeft / totalStageTime : 1;
+  const isTimeWarning = timeRatio <= 0.20 && timeLeft > 0;
+  const isTimeCritical = (timeRatio <= 0.10 || timeLeft <= 10) && timeLeft > 0;
+
+  return (
+    <div className={`flex items-center gap-1.5 px-2.5 py-1 rounded-lg transition-all ${
+      frostBonusActive
+        ? 'bg-cyan-500/20 border border-cyan-400 text-cyan-700 dark:text-cyan-300 ring-2 ring-cyan-400/40'
+        : isTimeCritical
+        ? 'bg-rose-500/20 border border-rose-500 text-rose-600 dark:text-rose-400 animate-pulse'
+        : isTimeWarning
+        ? 'bg-amber-500/15 border border-amber-500/40 text-amber-600 dark:text-amber-400'
+        : 'bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-800'
+    }`}>
+      {frostBonusActive ? (
+        <Snowflake size={14} className="text-cyan-500 animate-spin" />
+      ) : (
+        <Clock size={14} className={
+          isTimeCritical
+            ? 'text-rose-600 dark:text-rose-400 animate-spin'
+            : isTimeWarning
+            ? 'text-amber-500'
+            : 'text-blue-500'
+        } />
+      )}
+      <div className="flex items-baseline gap-1 font-mono tabular-nums">
+        <span className={`text-sm sm:text-base font-bold ${
+          frostBonusActive
+            ? 'text-cyan-700 dark:text-cyan-300 font-extrabold'
+            : isTimeCritical
+            ? 'text-rose-600 dark:text-rose-400 font-extrabold'
+            : isTimeWarning
+            ? 'text-amber-600 dark:text-amber-400 font-bold'
+            : 'text-slate-900 dark:text-slate-100'
+        }`}>
+          {timeLeft.toFixed(1)}s
+        </span>
+        {frostBonusActive ? (
+          <span className="text-[10px] font-bold text-cyan-600 dark:text-cyan-300 uppercase">
+            +6s FROST
+          </span>
+        ) : (
+          <span className="text-[11px] text-slate-400 font-normal hidden sm:inline">
+            ({formatTimeMinutes(timeLeft)} / {totalStageTime.toFixed(1)}s)
+          </span>
+        )}
+      </div>
+    </div>
+  );
+};
+
+const ComboTimerWidget: React.FC<{
+  combo: number;
+  comboLastClearMs: number | null;
+  getPlayClockMs: () => number;
+  isPausedOrModal: boolean;
+  isComboCracking: boolean;
+}> = ({ combo, comboLastClearMs, getPlayClockMs, isPausedOrModal, isComboCracking }) => {
+  const barRef = useRef<HTMLDivElement>(null);
+  const textRef = useRef<HTMLSpanElement>(null);
+  const progressRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    const applyVisual = (remMs: number) => {
+      const frac = combo > 0 ? Math.max(0, Math.min(1, remMs / COMBO_WINDOW_MS)) : 0;
+      if (barRef.current) {
+        barRef.current.style.transform = `scaleY(${frac.toFixed(4)})`;
+        const nextColor =
+          frac <= 0.3
+            ? 'bg-rose-500 animate-pulse shadow-[0_0_8px_rgba(244,63,94,0.8)]'
+            : frac <= 0.6
+            ? 'bg-amber-400 shadow-[0_0_6px_rgba(251,191,36,0.6)]'
+            : 'bg-emerald-500 shadow-[0_0_6px_rgba(16,185,129,0.6)]';
+        barRef.current.className = `absolute inset-x-0 bottom-0 h-full w-full ${nextColor}`;
+      }
+      if (textRef.current) {
+        textRef.current.textContent = combo > 0 ? `${(remMs / 1000).toFixed(1)}s window` : '3.0s rule';
+        textRef.current.className = `text-[9px] tabular-nums mt-0.5 ${
+          combo >= 5
+            ? 'text-white/90'
+            : combo > 0 && frac <= 0.3
+            ? 'text-rose-600 dark:text-rose-400 font-bold'
+            : 'opacity-75'
+        }`;
+      }
+      if (progressRef.current) {
+        progressRef.current.setAttribute('aria-valuenow', String(Math.round(remMs)));
+      }
+    };
+
+    if (combo <= 0) {
+      applyVisual(0);
+      return;
+    }
+
+    const initialRem = getComboRemainingMs(
+      { combo, lastClearMs: comboLastClearMs, inventory: [], awardedMilestones: [] },
+      getPlayClockMs(),
+      COMBO_WINDOW_MS
+    );
+    applyVisual(initialRem);
+
+    if (isPausedOrModal) return;
+
+    let rafId = 0;
+    const tick = () => {
+      const rem = getComboRemainingMs(
+        { combo, lastClearMs: comboLastClearMs, inventory: [], awardedMilestones: [] },
+        getPlayClockMs(),
+        COMBO_WINDOW_MS
+      );
+      applyVisual(rem);
+      if (rem > 0) {
+        rafId = requestAnimationFrame(tick);
+      }
+    };
+    rafId = requestAnimationFrame(tick);
+    return () => cancelAnimationFrame(rafId);
+  }, [combo, comboLastClearMs, getPlayClockMs, isPausedOrModal]);
+
+  return (
+    <div
+      className="flex items-center gap-1.5 select-none"
+      title="Clear another snake within 3.0s to build your combo! Bomb explosions preserve your combo."
+    >
+      {/* Combo Readout Pill */}
+      <div
+        className={`relative flex items-center gap-1.5 px-2.5 py-1 rounded-lg font-mono text-xs font-bold tracking-tight shadow-sm transition-colors ${
+          isComboCracking
+            ? 'glass-cracking bg-rose-500 text-white'
+            : combo >= 15
+            ? 'bg-gradient-to-r from-sky-500 to-indigo-600 text-white ring-2 ring-sky-400/50'
+            : combo >= 10
+            ? 'bg-gradient-to-r from-rose-500 to-red-600 text-white ring-2 ring-rose-400/50'
+            : combo >= 5
+            ? 'bg-gradient-to-r from-amber-500 to-orange-500 text-white ring-2 ring-amber-400/40'
+            : combo > 0
+            ? 'bg-amber-500/15 border border-amber-500/40 text-amber-700 dark:text-amber-300'
+            : 'bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-slate-500 dark:text-slate-400'
+        }`}
+      >
+        <Zap size={13} className={combo >= 5 ? 'fill-white' : 'text-amber-500'} />
+        <div className="flex flex-col leading-none">
+          <span className="tabular-nums font-extrabold">{combo}x COMBO</span>
+          <span ref={textRef} className="text-[9px] tabular-nums mt-0.5 opacity-75">
+            {combo > 0 ? '3.0s window' : '3.0s rule'}
+          </span>
+        </div>
+      </div>
+
+      {/* Dedicated Vertical Combo Timer Bar (Drains TOP TO BOTTOM via GPU scaleY ref) */}
+      <div
+        ref={progressRef}
+        className="relative w-3 h-9 rounded-full bg-slate-200 dark:bg-slate-800 border border-slate-300 dark:border-slate-700 overflow-hidden shadow-inner"
+        role="progressbar"
+        aria-label="Combo timer remaining"
+        aria-valuemin={0}
+        aria-valuemax={COMBO_WINDOW_MS}
+        aria-valuenow={0}
+      >
+        <div
+          ref={barRef}
+          className="absolute inset-x-0 bottom-0 h-full w-full bg-emerald-500"
+          style={{
+            transformOrigin: 'bottom center',
+            transform: 'scaleY(0)',
+            willChange: 'transform'
+          }}
+        />
+      </div>
+    </div>
+  );
+};
+
+const HUDInner: React.FC<HUDProps> = ({
   lives,
   maxLives,
   arrowsRemaining,
   totalArrows,
-  timeLeft,
-  totalStageTime,
+  timeAlertLevel,
   score,
   coins,
   isCoinBouncing = false,
@@ -71,7 +302,9 @@ export const HUD: React.FC<HUDProps> = ({
   rainbowModeActive = false,
   blockedNotice = null,
   combo,
-  comboRemainingMs,
+  comboLastClearMs,
+  getPlayClockMs,
+  isPausedOrModal,
   awardedMilestones = [],
   activeBombCarriersCount = 0,
   hintsRemaining,
@@ -92,28 +325,9 @@ export const HUD: React.FC<HUDProps> = ({
   strategicAssistActive = false,
   onOpenAssist
 }) => {
-  const formatTimeMinutes = (sec: number) => {
-    const safe = Math.max(0, sec);
-    const mins = Math.floor(safe / 60);
-    const s = Math.floor(safe % 60);
-    return `${mins}:${s < 10 ? '0' : ''}${s}`;
-  };
-
-  const timeRatio = totalStageTime > 0 ? timeLeft / totalStageTime : 1;
-  const isTimeWarning = timeRatio <= 0.20 && timeLeft > 0;
-  const isTimeCritical = (timeRatio <= 0.10 || timeLeft <= 10) && timeLeft > 0;
+  const isTimeCritical = timeAlertLevel === 'critical';
+  const isTimeWarning = timeAlertLevel !== 'normal';
   const isLivesEmergency = lives === 1;
-
-  // Vertical 3-second Combo Timer Bar fraction synced to active play clock
-  const comboFraction =
-    combo > 0 ? Math.max(0, Math.min(1, comboRemainingMs / COMBO_WINDOW_MS)) : 0;
-  const comboSecText = combo > 0 ? `${(comboRemainingMs / 1000).toFixed(1)}s` : '3.0s';
-  const comboBarColor =
-    comboFraction <= 0.3
-      ? 'bg-rose-500 animate-pulse shadow-[0_0_8px_rgba(244,63,94,0.8)]'
-      : comboFraction <= 0.6
-      ? 'bg-amber-400 shadow-[0_0_6px_rgba(251,191,36,0.6)]'
-      : 'bg-emerald-500 shadow-[0_0_6px_rgba(16,185,129,0.6)]';
 
   // Next milestone computation
   const nextMilestone = combo < 5 ? 5 : combo < 10 ? 10 : combo < 15 ? 15 : null;
@@ -122,37 +336,7 @@ export const HUD: React.FC<HUDProps> = ({
   return (
     <div className="w-full flex flex-col gap-2 mb-2.5">
       {/* Escalating Emergency Warning Banners */}
-      {(isTimeWarning || isLivesEmergency) && (
-        <div className={`flex items-center justify-between px-3 py-2 rounded-xl text-xs font-semibold transition-all duration-300 ${
-          isTimeCritical && isLivesEmergency
-            ? 'bg-rose-600 text-white border-2 border-rose-400 shadow-lg shadow-rose-600/30 animate-pulse'
-            : isTimeCritical
-            ? 'bg-rose-500/20 border border-rose-500 text-rose-700 dark:text-rose-300 animate-pulse shadow-md'
-            : isTimeWarning
-            ? 'bg-amber-500/15 border border-amber-500/40 text-amber-800 dark:text-amber-200 animate-pulse'
-            : 'bg-rose-500/15 border border-rose-500/30 text-rose-700 dark:text-rose-300 animate-pulse'
-        }`}>
-          <div className="flex items-center gap-2">
-            <AlertTriangle size={16} className={`shrink-0 ${
-              isTimeCritical ? 'text-rose-400 animate-bounce' : 'text-amber-500'
-            }`} />
-            <div>
-              {isTimeCritical && isLivesEmergency ? (
-                <span>CRITICAL DANGER: 1 Life Remaining &amp; Only {timeLeft.toFixed(1)}s Left!</span>
-              ) : isTimeCritical ? (
-                <span>CRITICAL TIME ALERT: Only {timeLeft.toFixed(1)}s Remaining! Clear open paths immediately!</span>
-              ) : isTimeWarning ? (
-                <span>EMERGENCY TIME WARNING: {timeLeft.toFixed(1)}s Remaining! Look for rapid exit angles.</span>
-              ) : (
-                <span>EMERGENCY WARNING: 1 Life Remaining! Scan carefully or trigger a Bomb Snake.</span>
-              )}
-            </div>
-          </div>
-          <span className="text-[10px] uppercase font-mono tracking-wider opacity-90 hidden sm:inline ml-2 whitespace-nowrap">
-            {isTimeCritical ? 'ACT NOW' : 'SCAN CAREFULLY'}
-          </span>
-        </div>
-      )}
+      <StageEmergencyBanner lives={lives} />
 
       {/* Top HUD bar with tabular metrics */}
       <div className={`flex flex-wrap items-center justify-between gap-2.5 p-2.5 sm:px-4 sm:py-2.5 rounded-xl bg-white dark:bg-slate-900 border transition-all ${
@@ -234,50 +418,8 @@ export const HUD: React.FC<HUDProps> = ({
           )}
         </div>
 
-        {/* Countdown Timer (+Frost freeze indicator) */}
-        <div className={`flex items-center gap-1.5 px-2.5 py-1 rounded-lg transition-all ${
-          frostBonusActive
-            ? 'bg-cyan-500/20 border border-cyan-400 text-cyan-700 dark:text-cyan-300 ring-2 ring-cyan-400/40'
-            : isTimeCritical
-            ? 'bg-rose-500/20 border border-rose-500 text-rose-600 dark:text-rose-400 animate-pulse'
-            : isTimeWarning
-            ? 'bg-amber-500/15 border border-amber-500/40 text-amber-600 dark:text-amber-400'
-            : 'bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-800'
-        }`}>
-          {frostBonusActive ? (
-            <Snowflake size={14} className="text-cyan-500 animate-spin" />
-          ) : (
-            <Clock size={14} className={
-              isTimeCritical
-                ? 'text-rose-600 dark:text-rose-400 animate-spin'
-                : isTimeWarning
-                ? 'text-amber-500'
-                : 'text-blue-500'
-            } />
-          )}
-          <div className="flex items-baseline gap-1 font-mono tabular-nums">
-            <span className={`text-sm sm:text-base font-bold ${
-              frostBonusActive
-                ? 'text-cyan-700 dark:text-cyan-300 font-extrabold'
-                : isTimeCritical
-                ? 'text-rose-600 dark:text-rose-400 font-extrabold'
-                : isTimeWarning
-                ? 'text-amber-600 dark:text-amber-400 font-bold'
-                : 'text-slate-900 dark:text-slate-100'
-            }`}>
-              {timeLeft.toFixed(1)}s
-            </span>
-            {frostBonusActive ? (
-              <span className="text-[10px] font-bold text-cyan-600 dark:text-cyan-300 uppercase">
-                +6s FROST
-              </span>
-            ) : (
-              <span className="text-[11px] text-slate-400 font-normal hidden sm:inline">
-                ({formatTimeMinutes(timeLeft)} / {totalStageTime.toFixed(1)}s)
-              </span>
-            )}
-          </div>
-        </div>
+        {/* Countdown Timer (+Frost freeze indicator, isolated 10Hz subscription) */}
+        <StageCountdownBadge frostBonusActive={frostBonusActive} />
 
         {/* Interactive Coin Counter */}
         <div
@@ -310,60 +452,13 @@ export const HUD: React.FC<HUDProps> = ({
             </span>
           </div>
 
-          <div
-            className="flex items-center gap-1.5 select-none"
-            title="Clear another snake within 3.0s to build your combo! Bomb explosions preserve your combo."
-          >
-            {/* Combo Readout Pill */}
-            <div
-              className={`relative flex items-center gap-1.5 px-2.5 py-1 rounded-lg font-mono text-xs font-bold tracking-tight shadow-sm transition-colors ${
-                isComboCracking
-                  ? 'glass-cracking bg-rose-500 text-white'
-                  : combo >= 15
-                  ? 'bg-gradient-to-r from-sky-500 to-indigo-600 text-white ring-2 ring-sky-400/50'
-                  : combo >= 10
-                  ? 'bg-gradient-to-r from-rose-500 to-red-600 text-white ring-2 ring-rose-400/50'
-                  : combo >= 5
-                  ? 'bg-gradient-to-r from-amber-500 to-orange-500 text-white ring-2 ring-amber-400/40'
-                  : combo > 0
-                  ? 'bg-amber-500/15 border border-amber-500/40 text-amber-700 dark:text-amber-300'
-                  : 'bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-slate-500 dark:text-slate-400'
-              }`}
-            >
-              <Zap size={13} className={combo >= 5 ? 'fill-white' : 'text-amber-500'} />
-              <div className="flex flex-col leading-none">
-                <span className="tabular-nums font-extrabold">{combo}x COMBO</span>
-                <span className={`text-[9px] tabular-nums mt-0.5 ${
-                  combo >= 5
-                    ? 'text-white/90'
-                    : combo > 0 && comboFraction <= 0.3
-                    ? 'text-rose-600 dark:text-rose-400 font-bold'
-                    : 'opacity-75'
-                }`}>
-                  {combo > 0 ? `${comboSecText} window` : '3.0s rule'}
-                </span>
-              </div>
-            </div>
-
-            {/* Dedicated Vertical Combo Timer Bar (Drains TOP TO BOTTOM) */}
-            <div
-              className="relative w-3 h-9 rounded-full bg-slate-200 dark:bg-slate-800 border border-slate-300 dark:border-slate-700 overflow-hidden shadow-inner"
-              role="progressbar"
-              aria-label="Combo timer remaining"
-              aria-valuemin={0}
-              aria-valuemax={COMBO_WINDOW_MS}
-              aria-valuenow={Math.round(comboRemainingMs)}
-            >
-              <div
-                className={`absolute inset-x-0 bottom-0 h-full w-full ${comboBarColor}`}
-                style={{
-                  transformOrigin: 'bottom center',
-                  transform: `scaleY(${comboFraction.toFixed(4)})`,
-                  willChange: 'transform'
-                }}
-              />
-            </div>
-          </div>
+          <ComboTimerWidget
+            combo={combo}
+            comboLastClearMs={comboLastClearMs}
+            getPlayClockMs={getPlayClockMs}
+            isPausedOrModal={isPausedOrModal}
+            isComboCracking={isComboCracking}
+          />
         </div>
 
         {/* Scorecard & Brain Training Buttons */}
@@ -571,3 +666,5 @@ export const HUD: React.FC<HUDProps> = ({
     </div>
   );
 };
+
+export const HUD = React.memo(HUDInner);

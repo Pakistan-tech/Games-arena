@@ -98,10 +98,12 @@ import {
 import {
   claimMilestoneReward,
   fetchPlayerGlobalRank,
+  fetchServerSessionRole,
   loadLocalPlayerSession,
   loadPausedRunState,
   savePausedRunState,
   signOutPlayer,
+  startVerifiedStageRun,
   submitVerifiedStageRun,
   subscribeAuthSession,
   syncPrivateGameInventory,
@@ -109,6 +111,7 @@ import {
 } from './services/playerService';
 import { GameBoard, BombDetonationFx } from './components/GameBoard';
 import { BombSecuredNotice, HUD } from './components/HUD';
+import { setStageClockSnapshot } from './services/stageClockStore';
 import { ScorecardModal } from './components/ScorecardModal';
 import { StageSelectModal } from './components/StageSelectModal';
 import { PictureSelectModal } from './components/PictureSelectModal';
@@ -151,22 +154,18 @@ export default function App() {
 
   const [isMuted, setIsMuted] = useState<boolean>(() => sound.isMuted());
 
-  // Admin Testing & Reviewer Account State (auto-enabled for authorized reviewer email, ?admin=1, or dev preview)
-  const ADMIN_EMAILS = useMemo(() => new Set(['muhammad.ahsan.ext@gmail.com']), []);
-  const [isAdmin, setIsAdmin] = useState<boolean>(() => {
-    if (typeof window !== 'undefined') {
-      const params = new URLSearchParams(window.location.search);
-      if (params.get('admin') === '1' || params.get('admin') === 'true') return true;
-      const stored = localStorage.getItem('ae_admin_tester');
-      if (stored === 'true') return true;
-      if (stored === 'false') return false;
-      const host = window.location.hostname;
-      if (host === 'localhost' || host === '127.0.0.1' || host.startsWith('ais-dev-')) {
-        return true;
-      }
+  // Server-authorized Admin Testing & Reviewer State (never granted via URL params, hostnames, or localStorage)
+  const [canUseAdmin, setCanUseAdmin] = useState<boolean>(false);
+  const [isAdmin, setIsAdmin] = useState<boolean>(false);
+  const isAdminRef = useRef<boolean>(false);
+  const adminAssistUsedInRunRef = useRef<boolean>(false);
+  useEffect(() => {
+    isAdminRef.current = isAdmin;
+    if (isAdmin) {
+      adminAssistUsedInRunRef.current = true;
+      activeRunIsAdminPreviewRef.current = true;
     }
-    return false;
-  });
+  }, [isAdmin]);
   const [unlimitedLives, setUnlimitedLives] = useState<boolean>(false);
   const [revealFreeArrows, setRevealFreeArrows] = useState<boolean>(false);
   const [freezeTimer, setFreezeTimer] = useState<boolean>(false);
@@ -221,11 +220,38 @@ export default function App() {
   const [mistakes, setMistakes] = useState<number>(0);
   const [cleanTaps, setCleanTaps] = useState<number>(0);
   const [score, setScore] = useState<number>(0);
-  const [elapsedSec, setElapsedSec] = useState<number>(0);
-  const [parTimeSec, setParTimeSec] = useState<number>(75);
   const [totalStageTime, setTotalStageTime] = useState<number>(75);
-  const [timeLeft, setTimeLeft] = useState<number>(75);
+  const [frozenTimeLeft, setFrozenTimeLeft] = useState<number>(75);
+  const [timeAlertLevel, setTimeAlertLevel] = useState<'normal' | 'warning' | 'critical'>('normal');
+  const timeLeftRef = useRef<number>(75);
+  const elapsedSecRef = useRef<number>(0);
+  const totalStageTimeRef = useRef<number>(75);
+  const timeAlertLevelRef = useRef<'normal' | 'warning' | 'critical'>('normal');
   const [stageName, setStageName] = useState<string>('Stage 1: Harmonic Currents (Easy)');
+
+  const computeTimeAlertLevel = (t: number, total: number): 'normal' | 'warning' | 'critical' => {
+    if (t <= 0) return 'normal';
+    const ratio = total > 0 ? t / total : 1;
+    if (ratio <= 0.10 || t <= 10) return 'critical';
+    if (ratio <= 0.20) return 'warning';
+    return 'normal';
+  };
+
+  const syncStageClockRefs = useCallback((nextTimeLeft: number, nextElapsed: number, nextTotal?: number) => {
+    const total = nextTotal ?? totalStageTimeRef.current;
+    timeLeftRef.current = nextTimeLeft;
+    elapsedSecRef.current = nextElapsed;
+    if (nextTotal !== undefined) {
+      totalStageTimeRef.current = nextTotal;
+      setTotalStageTime(nextTotal);
+    }
+    setStageClockSnapshot(nextTimeLeft, nextElapsed, total);
+    const nextLevel = computeTimeAlertLevel(nextTimeLeft, total);
+    if (nextLevel !== timeAlertLevelRef.current) {
+      timeAlertLevelRef.current = nextLevel;
+      setTimeAlertLevel(nextLevel);
+    }
+  }, []);
 
   // Paused Run Snapshot preserved across Home / Profile / Leaderboard / App restarts
   const [pausedRun, setPausedRun] = useState<PausedRunState | null>(() => loadPausedRunState());
@@ -240,7 +266,6 @@ export default function App() {
   const [comboBombState, setComboBombState] = useState<ComboBombState>(() => loadComboBombState());
   const comboBombRef = useRef<ComboBombState>(comboBombState);
   const combo = comboBombState.combo;
-  const [comboRemainingMs, setComboRemainingMs] = useState<number>(0);
   const [maxComboRun, setMaxComboRun] = useState<number>(0);
 
   // Monotonic active-play clock excluding pause & modal dialogs
@@ -267,8 +292,18 @@ export default function App() {
     saveComboBombState(comboBombState);
   }, [comboBombState]);
 
-  // Run-scoped telemetry counters for verified leaderboard submissions
+  // Run-scoped telemetry & server-issued run verification state
   const hasSubmittedRunRef = useRef<boolean>(false);
+  const activeRunTokenRef = useRef<string | null>(null);
+  const activeRunIsAdminPreviewRef = useRef<boolean>(false);
+  const markAdminAssistUsed = useCallback(() => {
+    if (isAdminRef.current) {
+      adminAssistUsedInRunRef.current = true;
+      activeRunIsAdminPreviewRef.current = true;
+    }
+  }, []);
+  const coinsAtRunStartRef = useRef<number>(0);
+  const adminPreviewCoinsGrantedRef = useRef<boolean>(false);
   const bombsCollectedRunRef = useRef<number>(0);
   const bombsUsedRunRef = useRef<number>(0);
 
@@ -424,11 +459,11 @@ export default function App() {
     if (hydratedSessionUidRef.current !== sess.publicProfile.uid) {
       hydratedSessionUidRef.current = sess.publicProfile.uid;
 
-      // Sync cloud/local saved coins & bombs into gameplay state
+      // Sync cloud/local saved coins & bombs into gameplay state (cloud balance is authoritative)
       setCoins((localCoins) => {
-        const merged = Math.max(localCoins, sess.privateData.coins);
-        coinsRef.current = merged;
-        return merged;
+        const authoritativeCoins = sess.isCloudBacked ? sess.privateData.coins : localCoins;
+        coinsRef.current = authoritativeCoins;
+        return authoritativeCoins;
       });
 
       if (sess.privateData.savedBombs.length > 0) {
@@ -505,11 +540,13 @@ export default function App() {
       if (r !== null) setGlobalRank(r);
     });
 
-    const userEmail = (sess.privateData.email || '').trim().toLowerCase();
-    if (userEmail && ADMIN_EMAILS.has(userEmail) && localStorage.getItem('ae_admin_tester') !== 'false') {
-      setIsAdmin(true);
-    }
-  }, [ADMIN_EMAILS]);
+    fetchServerSessionRole().then((role) => {
+      setCanUseAdmin(role.isAdmin);
+      if (!role.isAdmin) {
+        setIsAdmin(false);
+      }
+    });
+  }, []);
 
   // Live Firebase Auth Subscription
   useEffect(() => {
@@ -518,6 +555,8 @@ export default function App() {
         hydrateStateFromSession(sess);
         setIsAuthModalOpen(false);
       } else {
+        setCanUseAdmin(false);
+        setIsAdmin(false);
         const local = loadLocalPlayerSession();
         if (local) {
           hydrateStateFromSession(local);
@@ -542,11 +581,6 @@ export default function App() {
       localStorage.setItem('ae_theme', 'light');
     }
   }, [isDark]);
-
-  // Persist admin toggle
-  useEffect(() => {
-    localStorage.setItem('ae_admin_tester', isAdmin ? 'true' : 'false');
-  }, [isAdmin]);
 
   // Helper to compute deterministic seed for any target puzzle
   const computeSeedFor = (m: GameMode, sId: number, pIdx: number, fIdx: number) => {
@@ -591,6 +625,11 @@ export default function App() {
       comboPauseSnapshotRef.current = null;
 
       hasSubmittedRunRef.current = false;
+      activeRunTokenRef.current = null;
+      activeRunIsAdminPreviewRef.current = Boolean(isAdminRef.current);
+      adminAssistUsedInRunRef.current = Boolean(isAdminRef.current);
+      coinsAtRunStartRef.current = coinsRef.current;
+      adminPreviewCoinsGrantedRef.current = false;
       analyticsRecordedRunRef.current = false;
       assistPromptShownThisRunRef.current = false;
       moveHistoryRef.current = [];
@@ -614,7 +653,7 @@ export default function App() {
       setDetonationsQueue([]);
       setBombSecuredNotice(null);
       setFrostBonusActive(false);
-      setElapsedSec(0);
+      syncStageClockRefs(totalStageTimeRef.current, 0);
       setMistakes(0);
       setHintsUsed(0);
       setCleanTaps(0);
@@ -740,9 +779,8 @@ export default function App() {
 
       const arrowCount = arrowsWithBombs.length;
       const calculatedStageTime = Math.round(arrowCount * 1.5 * 10) / 10;
-      setTotalStageTime(calculatedStageTime);
-      setTimeLeft(calculatedStageTime);
-      setParTimeSec(calculatedStageTime);
+      syncStageClockRefs(calculatedStageTime, 0, calculatedStageTime);
+      setFrozenTimeLeft(calculatedStageTime);
 
       const initialActive = new Set<number>();
       const own = new Int16Array(w * h).fill(-1);
@@ -755,12 +793,30 @@ export default function App() {
 
       setActiveArrowIds(initialActive);
       setOwnGrid(own);
+
+      // Issue cryptographic server run token bound to stage/mode & snake count
+      if (!options?.startPaused) {
+        const isPreviewStage = Boolean(isAdminRef.current) || adminAssistUsedInRunRef.current;
+        startVerifiedStageRun({
+          mode: targetMode,
+          stageId: targetStageId,
+          expectedArrows: arrowsWithBombs.length,
+          isAdminPreview: isPreviewStage
+        }).then((tokenRes) => {
+          if (tokenRes.ok && tokenRes.runToken) {
+            activeRunTokenRef.current = tokenRes.runToken;
+            activeRunIsAdminPreviewRef.current = Boolean(tokenRes.isAdminRun || isPreviewStage);
+          }
+        });
+      }
     },
-    [mode, stageId, picIndex, freeDiffIndex, clearBombWaveTimeouts]
+    [mode, stageId, picIndex, freeDiffIndex, clearBombWaveTimeouts, syncStageClockRefs]
   );
 
   // Restore exact paused run state into board without regenerating puzzle
   const hydrateFromPausedRun = useCallback((saved: PausedRunState) => {
+    activeRunTokenRef.current = saved.runToken ?? null;
+    coinsAtRunStartRef.current = coinsRef.current;
     setMode(saved.mode);
     setStageId(saved.stageId);
     setStageName(saved.stageName);
@@ -789,10 +845,8 @@ export default function App() {
     setMistakes(saved.mistakes);
     setCleanTaps(saved.cleanTaps);
     setScore(saved.score);
-    setElapsedSec(saved.elapsedSec);
-    setTotalStageTime(saved.totalStageTime);
-    setTimeLeft(saved.timeLeft);
-    setParTimeSec(saved.parTimeSec);
+    syncStageClockRefs(saved.timeLeft, saved.elapsedSec, saved.totalStageTime);
+    setFrozenTimeLeft(saved.timeLeft);
     setMaxComboRun(saved.maxComboRun);
 
     if (typeof window !== 'undefined') {
@@ -817,16 +871,14 @@ export default function App() {
       };
       comboBombRef.current = nextComboState;
       setComboBombState(nextComboState);
-      setComboRemainingMs(wallRem);
     } else if (comboBombRef.current.combo > 0) {
       const resetState = applyComboReset(comboBombRef.current);
       comboBombRef.current = resetState;
       setComboBombState(resetState);
-      setComboRemainingMs(0);
     }
 
     setIsPaused(true);
-  }, [getPlayClockMs]);
+  }, [getPlayClockMs, syncStageClockRefs]);
 
   // Initial App Boot: restore paused run if present, otherwise prepare default puzzle silently behind Home Dashboard
   useEffect(() => {
@@ -880,6 +932,7 @@ export default function App() {
   const buildPausedRunSnapshot = useCallback((): PausedRunState => {
     const snapCombo = captureComboWallClockSnapshot();
     return {
+      runToken: activeRunTokenRef.current ?? undefined,
       mode,
       stageId,
       stageName,
@@ -896,10 +949,10 @@ export default function App() {
       mistakes,
       cleanTaps,
       score,
-      elapsedSec,
-      totalStageTime,
-      timeLeft,
-      parTimeSec,
+      elapsedSec: elapsedSecRef.current,
+      totalStageTime: totalStageTimeRef.current,
+      timeLeft: timeLeftRef.current,
+      parTimeSec: totalStageTimeRef.current,
       maxComboRun,
       comboAtPause: snapCombo.comboAtPause,
       comboRemainingMsAtPause: snapCombo.remainingMsAtPause,
@@ -924,10 +977,6 @@ export default function App() {
     mistakes,
     cleanTaps,
     score,
-    elapsedSec,
-    totalStageTime,
-    timeLeft,
-    parTimeSec,
     maxComboRun
   ]);
 
@@ -944,7 +993,6 @@ export default function App() {
           const resetCombo = applyComboReset(comboBombRef.current);
           comboBombRef.current = resetCombo;
           setComboBombState(resetCombo);
-          setComboRemainingMs(0);
         } else {
           const remainingWallMs = Math.max(0, Math.min(COMBO_WINDOW_MS, deadline - Date.now()));
           const playNow = getPlayClockMs();
@@ -954,8 +1002,27 @@ export default function App() {
           };
           comboBombRef.current = adjustedState;
           setComboBombState(adjustedState);
-          setComboRemainingMs(remainingWallMs);
         }
+      }
+
+      if (isAdminRef.current) {
+        adminAssistUsedInRunRef.current = true;
+        activeRunIsAdminPreviewRef.current = true;
+      }
+
+      if (!activeRunTokenRef.current && arrows.length > 0) {
+        const isPreviewStage = Boolean(isAdminRef.current) || adminAssistUsedInRunRef.current;
+        startVerifiedStageRun({
+          mode,
+          stageId,
+          expectedArrows: arrows.length,
+          isAdminPreview: isPreviewStage
+        }).then((tokenRes) => {
+          if (tokenRes.ok && tokenRes.runToken) {
+            activeRunTokenRef.current = tokenRes.runToken;
+            activeRunIsAdminPreviewRef.current = Boolean(tokenRes.isAdminRun || isPreviewStage);
+          }
+        });
       }
 
       comboPauseSnapshotRef.current = null;
@@ -966,20 +1033,72 @@ export default function App() {
       setIsPaused(false);
       setCurrentScreen('play');
     },
-    [getPlayClockMs]
+    [getPlayClockMs, arrows.length, mode, stageId]
   );
 
   // Open Pause Menu from Gameplay
   const handleOpenPauseMenu = useCallback(() => {
+    setFrozenTimeLeft(timeLeftRef.current);
     captureComboWallClockSnapshot();
     setIsPaused(true);
     setIsPauseMenuOpen(true);
   }, [captureComboWallClockSnapshot]);
 
+  // Auto-pause & save run when Android WebView / mobile browser backgrounds
+  const autoPauseOnBackground = useCallback(() => {
+    if (
+      currentScreen === 'play' &&
+      !isPaused &&
+      !isVictory &&
+      !isGameOver &&
+      !isPrincessSlideWinning &&
+      activeArrowIds.size > 0 &&
+      arrows.length > 0
+    ) {
+      setFrozenTimeLeft(timeLeftRef.current);
+      const snapshot = buildPausedRunSnapshot();
+      savePausedRunState(snapshot);
+      setPausedRun(snapshot);
+      setIsPaused(true);
+    }
+  }, [
+    currentScreen,
+    isPaused,
+    isVictory,
+    isGameOver,
+    isPrincessSlideWinning,
+    activeArrowIds.size,
+    arrows.length,
+    buildPausedRunSnapshot
+  ]);
+
+  const autoPauseOnBackgroundRef = useRef(autoPauseOnBackground);
+  useEffect(() => {
+    autoPauseOnBackgroundRef.current = autoPauseOnBackground;
+  }, [autoPauseOnBackground]);
+
+  useEffect(() => {
+    const onVisibilityChange = () => {
+      if (document.visibilityState === 'hidden') {
+        autoPauseOnBackgroundRef.current();
+      }
+    };
+    const onPageHide = () => {
+      autoPauseOnBackgroundRef.current();
+    };
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    window.addEventListener('pagehide', onPageHide);
+    return () => {
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+      window.removeEventListener('pagehide', onPageHide);
+    };
+  }, []);
+
   // Save & return cleanly to Home Dashboard (or another screen) without restarting puzzle
   const handleNavigateAwayFromPlay = useCallback(
     (destination: AppScreen) => {
       if (currentScreen === 'play' && !isVictory && !isGameOver && activeArrowIds.size > 0 && arrows.length > 0) {
+        setFrozenTimeLeft(timeLeftRef.current);
         const snapshot = buildPausedRunSnapshot();
         savePausedRunState(snapshot);
         setPausedRun(snapshot);
@@ -993,7 +1112,12 @@ export default function App() {
       setIsPauseMenuOpen(false);
       setCurrentScreen(destination);
 
-      if (playerSessionRef.current) {
+      if (
+        playerSessionRef.current &&
+        !adminPreviewCoinsGrantedRef.current &&
+        !adminAssistUsedInRunRef.current &&
+        !isAdminRef.current
+      ) {
         syncPrivateGameInventory(playerSessionRef.current, {
           coins: coinsRef.current,
           savedBombs: comboBombRef.current.inventory,
@@ -1066,24 +1190,52 @@ export default function App() {
       const sess = playerSessionRef.current;
       if (!sess) return;
 
-      submitVerifiedStageRun(sess, input, comboBombRef.current.inventory, coinsRef.current).then(
-        (res) => {
-          if (res.verified) {
-            setPlayerSession(res.session);
-            playerSessionRef.current = res.session;
-            fetchPlayerGlobalRank(res.session.publicProfile.totalScore).then((r) => {
-              if (r !== null) setGlobalRank(r);
-            });
-            if (res.newlyUnlockedAchievements.length > 0) {
-              const titles = res.newlyUnlockedAchievements
-                .map((id) => ACHIEVEMENTS_CATALOG.find((a) => a.id === id)?.title || id)
-                .join(', ');
-              setAchievementNotice(`Achievement Unlocked: ${titles}!`);
-              setTimeout(() => setAchievementNotice(null), 4500);
-            }
+      const runToken = activeRunTokenRef.current ?? undefined;
+      const isAdminReviewRun =
+        activeRunIsAdminPreviewRef.current ||
+        adminAssistUsedInRunRef.current ||
+        isAdminRef.current;
+      const hadNonPreviewToken = Boolean(runToken) && !activeRunIsAdminPreviewRef.current;
+      activeRunTokenRef.current = null;
+      activeRunIsAdminPreviewRef.current = false;
+
+      if (isAdminReviewRun && hadNonPreviewToken) {
+        return;
+      }
+
+      const earnedInRun =
+        isAdminReviewRun || adminPreviewCoinsGrantedRef.current
+          ? 0
+          : Math.max(0, Math.min(350, coinsRef.current - coinsAtRunStartRef.current));
+      const authoritativeTotalCoins = sess.isCloudBacked
+        ? sess.privateData.coins + earnedInRun
+        : coinsRef.current;
+
+      submitVerifiedStageRun(
+        sess,
+        {
+          ...input,
+          runToken,
+          coinsEarnedInRun: earnedInRun
+        },
+        comboBombRef.current.inventory,
+        authoritativeTotalCoins
+      ).then((res) => {
+        if (res.verified) {
+          setPlayerSession(res.session);
+          playerSessionRef.current = res.session;
+          fetchPlayerGlobalRank(res.session.publicProfile.totalScore).then((r) => {
+            if (r !== null) setGlobalRank(r);
+          });
+          if (res.newlyUnlockedAchievements.length > 0) {
+            const titles = res.newlyUnlockedAchievements
+              .map((id) => ACHIEVEMENTS_CATALOG.find((a) => a.id === id)?.title || id)
+              .join(', ');
+            setAchievementNotice(`Achievement Unlocked: ${titles}!`);
+            setTimeout(() => setAchievementNotice(null), 4500);
           }
         }
-      );
+      });
     },
     [recordStrategyRunOutcome]
   );
@@ -1093,12 +1245,15 @@ export default function App() {
     if (gameTimerRef.current) clearInterval(gameTimerRef.current);
     savePausedRunState(null);
     setPausedRun(null);
+    setFrozenTimeLeft(0);
 
     sound.playDefeat();
     const resetCombo = applyComboReset(comboBombRef.current);
     comboBombRef.current = resetCombo;
     setComboBombState(resetCombo);
 
+    const curElapsed = elapsedSecRef.current;
+    const curTotal = totalStageTimeRef.current;
     const snapshot: GameSnapshot = {
       stageId,
       stageName,
@@ -1107,8 +1262,8 @@ export default function App() {
       arrows,
       w: gridW,
       h: gridH,
-      elapsedSec,
-      totalStageTime,
+      elapsedSec: curElapsed,
+      totalStageTime: curTotal,
       timeLeft: 0,
       score,
       mistakes: mistakes + 1,
@@ -1119,7 +1274,7 @@ export default function App() {
 
     setLives((l) => Math.max(0, l - 1));
     const clearedCount = Math.max(0, arrows.length - activeArrowIds.size);
-    const timeTaken = Math.max(0.5, Math.round(elapsedSec * 10) / 10);
+    const timeTaken = Math.max(0.5, Math.round(curElapsed * 10) / 10);
 
     const recordResult = ScoreService.recordGameEnd({
       mode,
@@ -1128,7 +1283,7 @@ export default function App() {
       won: false,
       score,
       stars: 0,
-      timeSec: Math.round(elapsedSec),
+      timeSec: Math.round(curElapsed),
       mistakes: mistakes + 1,
       arrowsCleared: clearedCount,
       totalArrows: arrows.length,
@@ -1161,14 +1316,20 @@ export default function App() {
     arrows,
     gridW,
     gridH,
-    elapsedSec,
-    totalStageTime,
     score,
     mistakes,
     hints,
     maxComboRun,
     submitRunOutcomeToCloud
   ]);
+
+  const handleTimeExpiredRef = useRef(handleTimeExpired);
+  useEffect(() => {
+    handleTimeExpiredRef.current = handleTimeExpired;
+  }, [handleTimeExpired]);
+
+  const hasActiveBoardRef = useRef<boolean>(false);
+  hasActiveBoardRef.current = arrows.length > 0 && activeArrowIds.size > 0;
 
   // Keep monotonic active-play clock frozen whenever paused or off gameplay screen
   useEffect(() => {
@@ -1186,35 +1347,35 @@ export default function App() {
     }
   }, [isPausedOrModal]);
 
-  // Real-time 60fps 3-Second Combo Timer Bar & Exact Expiration Sync
+  // Single-timeout 3-Second Combo Expiration Sync (HUD ComboTimerWidget animates 60fps via GPU DOM ref)
   useEffect(() => {
     if (isPausedOrModal || comboBombState.combo <= 0) {
-      if (comboBombState.combo <= 0) {
-        setComboRemainingMs(0);
-      }
       return;
     }
 
-    let rafId = 0;
-    const tick = () => {
-      const nowPlayMs = getPlayClockMs();
-      const rem = getComboRemainingMs(comboBombRef.current, nowPlayMs, COMBO_WINDOW_MS);
-      if (rem <= 0) {
-        const expired = applyComboWindowExpired(comboBombRef.current, nowPlayMs, COMBO_WINDOW_MS);
+    const nowPlayMs = getPlayClockMs();
+    const rem = getComboRemainingMs(comboBombRef.current, nowPlayMs, COMBO_WINDOW_MS);
+    if (rem <= 0) {
+      const expired = applyComboWindowExpired(comboBombRef.current, nowPlayMs, COMBO_WINDOW_MS);
+      comboBombRef.current = expired;
+      setComboBombState(expired);
+      return;
+    }
+
+    const tid = window.setTimeout(() => {
+      const expiredAtMs = getPlayClockMs();
+      const currentRem = getComboRemainingMs(comboBombRef.current, expiredAtMs, COMBO_WINDOW_MS);
+      if (currentRem <= 0) {
+        const expired = applyComboWindowExpired(comboBombRef.current, expiredAtMs, COMBO_WINDOW_MS);
         comboBombRef.current = expired;
         setComboBombState(expired);
-        setComboRemainingMs(0);
-        return;
       }
-      setComboRemainingMs(rem);
-      rafId = requestAnimationFrame(tick);
-    };
+    }, rem + 8);
 
-    rafId = requestAnimationFrame(tick);
-    return () => cancelAnimationFrame(rafId);
+    return () => clearTimeout(tid);
   }, [isPausedOrModal, comboBombState.combo, comboBombState.lastClearMs, getPlayClockMs]);
 
-  // Pure Countdown Timer Effect (triggered only during active gameplay)
+  // Pure Countdown Timer Effect (updates stageClockStore at 10Hz — zero root App re-renders)
   useEffect(() => {
     if (isPausedOrModal || (isAdmin && freezeTimer)) {
       if (gameTimerRef.current) clearInterval(gameTimerRef.current);
@@ -1223,26 +1384,30 @@ export default function App() {
 
     if (gameTimerRef.current) clearInterval(gameTimerRef.current);
     gameTimerRef.current = window.setInterval(() => {
-      setTimeLeft((prev) => Math.max(0, Math.round((prev - 0.1) * 10) / 10));
-      setElapsedSec((prev) => prev + 0.1);
+      const nextTimeLeft = Math.max(0, Math.round((timeLeftRef.current - 0.1) * 10) / 10);
+      const nextElapsed = elapsedSecRef.current + 0.1;
+      syncStageClockRefs(nextTimeLeft, nextElapsed);
+
+      if (!hasActiveBoardRef.current) return;
+
+      if (nextTimeLeft <= 0 && !timeExpiredGuardRef.current) {
+        timeExpiredGuardRef.current = true;
+        handleTimeExpiredRef.current();
+      } else if (
+        nextTimeLeft > 0 &&
+        nextTimeLeft <= 5.0 &&
+        Math.abs(nextTimeLeft - Math.round(nextTimeLeft)) < 0.05
+      ) {
+        sound.playImpact();
+      }
     }, 100);
 
     return () => {
       if (gameTimerRef.current) clearInterval(gameTimerRef.current);
     };
-  }, [isPausedOrModal, isAdmin, freezeTimer]);
+  }, [isPausedOrModal, isAdmin, freezeTimer, syncStageClockRefs]);
 
-  // Final-5-second warning blip & guarded expiration check outside state updaters
-  useEffect(() => {
-    if (isPausedOrModal || arrows.length === 0 || activeArrowIds.size === 0) return;
-
-    if (timeLeft <= 0 && !timeExpiredGuardRef.current) {
-      timeExpiredGuardRef.current = true;
-      handleTimeExpired();
-    } else if (timeLeft > 0 && timeLeft <= 5.0 && Math.abs(timeLeft - Math.round(timeLeft)) < 0.05) {
-      sound.playImpact();
-    }
-  }, [timeLeft, isPausedOrModal, arrows.length, activeArrowIds.size, handleTimeExpired]);
+  const arrowByIdMap = useMemo(() => new Map(arrows.map((a) => [a.id, a])), [arrows]);
 
   // Princess Snake tracking: free status triggers pulsing highlight & lets player win on tap
   const princessArrow = useMemo(
@@ -1333,12 +1498,16 @@ export default function App() {
       setPausedRun(null);
       sound.playVictory();
 
-      const timeTaken = Math.max(0.1, Math.round((totalStageTime - timeLeft) * 10) / 10);
+      const snapTimeLeft = timeLeftRef.current;
+      const snapTotalTime = totalStageTimeRef.current;
+      setFrozenTimeLeft(snapTimeLeft);
+
+      const timeTaken = Math.max(0.1, Math.round((snapTotalTime - snapTimeLeft) * 10) / 10);
       const penalty = mistakes + hintsUsed;
       let stars = 1;
-      if (penalty === 0 && timeLeft >= totalStageTime * 0.3) {
+      if (penalty === 0 && snapTimeLeft >= snapTotalTime * 0.3) {
         stars = 3;
-      } else if (penalty <= 2 && timeLeft > 0) {
+      } else if (penalty <= 2 && snapTimeLeft > 0) {
         stars = 2;
       }
 
@@ -1369,6 +1538,12 @@ export default function App() {
       setIsNewHighRecord(recordResult.isNewHighRecord);
       setIsVictory(true);
 
+      const heartBonusCoins = lives * 5;
+      if (heartBonusCoins > 0) {
+        setCoins((c) => c + heartBonusCoins);
+        coinsRef.current += heartBonusCoins;
+      }
+
       submitRunOutcomeToCloud({
         mode,
         stageId,
@@ -1386,8 +1561,7 @@ export default function App() {
       });
     },
     [
-      totalStageTime,
-      timeLeft,
+      lives,
       mistakes,
       hintsUsed,
       mode,
@@ -1415,13 +1589,13 @@ export default function App() {
           clearTimeout(princessExitFallbackRef.current);
           princessExitFallbackRef.current = null;
         }
-        const speedBonus = Math.max(0, Math.floor(timeLeft * 20));
+        const speedBonus = Math.max(0, Math.floor(timeLeftRef.current * 20));
         const comboBonus = maxComboRun > 1 ? maxComboRun * 100 : 0;
         const flawlessBonus = mistakes === 0 ? 500 : 0;
         completeStageVictory(score + speedBonus + comboBonus + flawlessBonus, maxComboRun, arrows.length);
       }
     },
-    [isVictory, isGameOver, timeLeft, maxComboRun, mistakes, score, arrows.length, completeStageVictory]
+    [isVictory, isGameOver, maxComboRun, mistakes, score, arrows.length, completeStageVictory]
   );
 
   // Called by GameBoard when a manually clicked snake (especially the Princess) finishes sliding off-screen
@@ -1460,7 +1634,7 @@ export default function App() {
         setIdleHintPhase(null);
       }
 
-      const arrow = arrows.find((a) => a.id === arrowId);
+      const arrow = arrowByIdMap.get(arrowId);
       if (!arrow || !activeArrowIds.has(arrowId)) return;
 
       // Capture pre-move snapshot so Rewarded Undo Move can revert cleanly
@@ -1485,7 +1659,6 @@ export default function App() {
 
         comboBombRef.current = nextBombState;
         setComboBombState(nextBombState);
-        setComboRemainingMs(COMBO_WINDOW_MS);
 
         const nextCombo = nextBombState.combo;
         const nextMaxCombo = Math.max(maxComboRun, nextCombo);
@@ -1565,12 +1738,11 @@ export default function App() {
             )
           );
 
-          const snakeById = new Map(arrows.map((a) => [a.id, a]));
           chainResult.allVictimIds.forEach((vid) => {
             claimedSnakeIdsRef.current.add(vid);
             escapingSnakeIdsRef.current.add(vid);
             nextActive.delete(vid);
-            const victimSnake = snakeById.get(vid);
+            const victimSnake = arrowByIdMap.get(vid);
             if (victimSnake) {
               victimSnake.c.forEach((q) => {
                 ownGrid[q[1] * gridW + q[0]] = -1;
@@ -1583,7 +1755,8 @@ export default function App() {
           bombsUsedRunRef.current += chainResult.chainCount;
 
           if (chainResult.totalTimeBonusSec > 0) {
-            setTimeLeft((t) => Math.round((t + chainResult.totalTimeBonusSec) * 10) / 10);
+            const boostedTime = Math.round((timeLeftRef.current + chainResult.totalTimeBonusSec) * 10) / 10;
+            syncStageClockRefs(boostedTime, elapsedSecRef.current);
             setFrostBonusActive(true);
             setTimeout(() => setFrostBonusActive(false), 2200);
           }
@@ -1622,7 +1795,7 @@ export default function App() {
           chainResult.waves.forEach((wave, wIdx) => {
             const waveVictims: Arrow[] = [];
             wave.victimIds.forEach((vid) => {
-              const s = snakeById.get(vid);
+              const s = arrowByIdMap.get(vid);
               if (s) waveVictims.push(s);
             });
 
@@ -1706,7 +1879,13 @@ export default function App() {
         setCleanTaps((c) => c + 1);
         setActiveArrowIds(nextActive);
 
-        if ((bombBonusCoins > 0 || queenCoinsReward > 0) && playerSessionRef.current) {
+        if (
+          (bombBonusCoins > 0 || queenCoinsReward > 0) &&
+          playerSessionRef.current &&
+          !adminPreviewCoinsGrantedRef.current &&
+          !adminAssistUsedInRunRef.current &&
+          !isAdminRef.current
+        ) {
           syncPrivateGameInventory(playerSessionRef.current, {
             coins: coinsRef.current,
             savedBombs: nextBombState.inventory,
@@ -1716,7 +1895,7 @@ export default function App() {
 
         const newlyFreed = new Set<number>();
         nextActive.forEach((id) => {
-          const other = arrows.find((a) => a.id === id);
+          const other = arrowByIdMap.get(id);
           if (other && rayHit(ownGrid, gridW, gridH, other) < 0) {
             newlyFreed.add(id);
           }
@@ -1740,7 +1919,7 @@ export default function App() {
 
         if (wonStage) {
           const clearedCount = Math.max(1, arrows.length - nextActive.size);
-          const speedBonus = Math.max(0, Math.floor(timeLeft * 20));
+          const speedBonus = Math.max(0, Math.floor(timeLeftRef.current * 20));
           const comboBonus = nextMaxCombo > 1 ? nextMaxCombo * 100 : 0;
           const flawlessBonus = mistakes === 0 ? 500 : 0;
           const royalRescueBonus = isQueenVictory ? 2500 : arrow.isPrincess ? 500 : 0;
@@ -1828,8 +2007,12 @@ export default function App() {
           if (nextLives <= 0) {
             savePausedRunState(null);
             setPausedRun(null);
+            const curElapsed = elapsedSecRef.current;
+            const curTimeLeft = timeLeftRef.current;
+            const curTotalTime = totalStageTimeRef.current;
+            setFrozenTimeLeft(curTimeLeft);
             const clearedCount = Math.max(0, arrows.length - activeArrowIds.size);
-            const timeTaken = Math.max(0.5, Math.round(elapsedSec * 10) / 10);
+            const timeTaken = Math.max(0.5, Math.round(curElapsed * 10) / 10);
             const snapshot: GameSnapshot = {
               stageId,
               stageName,
@@ -1838,9 +2021,9 @@ export default function App() {
               arrows,
               w: gridW,
               h: gridH,
-              elapsedSec,
-              totalStageTime,
-              timeLeft,
+              elapsedSec: curElapsed,
+              totalStageTime: curTotalTime,
+              timeLeft: curTimeLeft,
               score,
               mistakes: nextMistakes,
               hints,
@@ -1854,7 +2037,7 @@ export default function App() {
               won: false,
               score,
               stars: 0,
-              timeSec: Math.round(elapsedSec),
+              timeSec: Math.round(curElapsed),
               mistakes: nextMistakes,
               arrowsCleared: clearedCount,
               totalArrows: arrows.length,
@@ -1888,8 +2071,8 @@ export default function App() {
               stageId,
               lives: nextLives,
               mistakesInRun: nextMistakes,
-              timeLeft,
-              totalStageTime,
+              timeLeft: timeLeftRef.current,
+              totalStageTime: totalStageTimeRef.current,
               stageFailsCount: adaptiveProfileRef.current.stageFailCounts[stageId] || 0
             })
           ) {
@@ -1904,6 +2087,7 @@ export default function App() {
     [
       isPausedOrModal,
       arrows,
+      arrowByIdMap,
       activeArrowIds,
       ownGrid,
       gridW,
@@ -1911,13 +2095,10 @@ export default function App() {
       score,
       cleanTaps,
       mistakes,
-      timeLeft,
-      elapsedSec,
       maxComboRun,
       unlimitedLives,
       lives,
       hints,
-      totalStageTime,
       mode,
       rainbowModeActive,
       idleHintSnakeId,
@@ -1928,6 +2109,7 @@ export default function App() {
       isVictory,
       isGameOver,
       getPlayClockMs,
+      syncStageClockRefs,
       completeStageVictory,
       submitRunOutcomeToCloud
     ]
@@ -2127,9 +2309,8 @@ export default function App() {
         setScore(lastDefeatSnapshot.score);
       }
 
-      setTotalStageTime(restoredTotalTime);
-      setTimeLeft(restoredTotalTime);
-      setElapsedSec(0);
+      syncStageClockRefs(restoredTotalTime, 0, restoredTotalTime);
+      setFrozenTimeLeft(restoredTotalTime);
       setLives(3);
       setIsGameOver(false);
       setContinueRevivedNotice(true);
@@ -2152,7 +2333,8 @@ export default function App() {
       findFreeSnakeId,
       lastDefeatSnapshot,
       totalStageTime,
-      clearBombWaveTimeouts
+      clearBombWaveTimeouts,
+      syncStageClockRefs
     ]
   );
 
@@ -2177,7 +2359,6 @@ export default function App() {
     const resetState = applyComboReset(comboBombRef.current);
     comboBombRef.current = resetState;
     setComboBombState(resetState);
-    setComboRemainingMs(0);
     setMaxComboRun(0);
     loadPuzzle(undefined, { startPaused: false });
     setCurrentScreen('play');
@@ -2246,6 +2427,12 @@ export default function App() {
   };
 
   const handleClaimMilestone = async (mStage: MilestoneStageId) => {
+    if (milestoneIsAdminPreview) {
+      setMilestoneClaimError(
+        `Admin Preview Mode: clear Stage ${mStage} cleanly on a linked account to claim this code.`
+      );
+      return;
+    }
     const sess = playerSessionRef.current;
     if (!sess) {
       setMilestoneClaimError('Sign in or continue as guest first to bind your milestone reward.');
@@ -2253,14 +2440,7 @@ export default function App() {
     }
     setIsClaimingMilestone(true);
     setMilestoneClaimError(null);
-    const highestDone = Math.max(
-      sess.publicProfile.highestStageCompleted,
-      stageId,
-      mStage
-    );
-    const res = await claimMilestoneReward(sess, mStage, highestDone, {
-      isAdminPreview: milestoneIsAdminPreview
-    });
+    const res = await claimMilestoneReward(sess, mStage);
     setIsClaimingMilestone(false);
 
     setPlayerSession(res.session);
@@ -2268,8 +2448,8 @@ export default function App() {
     if (res.record) {
       setMilestonePreviewRecord(res.record);
       if (res.claimed) {
-        setCoins((c) => c + res.record!.bonusCoins);
-        coinsRef.current += res.record!.bonusCoins;
+        setCoins(res.session.privateData.coins);
+        coinsRef.current = res.session.privateData.coins;
         sound.playMilestoneUnlocked(15);
       }
     }
@@ -2280,7 +2460,10 @@ export default function App() {
 
   // Admin Testing Simulator Actions
   const handleAdminSimulateDefeat = () => {
+    markAdminAssistUsed();
     setCurrentScreen('play');
+    setFrozenTimeLeft(0);
+    syncStageClockRefs(0, elapsedSecRef.current);
     const snapshot: GameSnapshot = {
       stageId,
       stageName,
@@ -2289,8 +2472,8 @@ export default function App() {
       arrows,
       w: gridW,
       h: gridH,
-      elapsedSec,
-      totalStageTime,
+      elapsedSec: elapsedSecRef.current,
+      totalStageTime: totalStageTimeRef.current,
       timeLeft: 0,
       score,
       mistakes: mistakes + 1,
@@ -2298,7 +2481,6 @@ export default function App() {
       combo: maxComboRun
     };
     setLastDefeatSnapshot(snapshot);
-    setTimeLeft(0);
     setLives(0);
     setIsGameOver(true);
     sound.playDefeat();
@@ -2315,9 +2497,9 @@ export default function App() {
         arrows,
         w: gridW,
         h: gridH,
-        elapsedSec,
-        totalStageTime,
-        timeLeft,
+        elapsedSec: elapsedSecRef.current,
+        totalStageTime: totalStageTimeRef.current,
+        timeLeft: timeLeftRef.current,
         score,
         mistakes,
         hints,
@@ -2329,7 +2511,9 @@ export default function App() {
   };
 
   const handleAdminSimulateVictory = () => {
+    markAdminAssistUsed();
     setCurrentScreen('play');
+    setFrozenTimeLeft(timeLeftRef.current);
     const previewBonus = isQueenStage ? 2500 : 500;
     const previewScore = Math.max(score, Math.max(10, arrows.length) * 100 + previewBonus);
     setScore(previewScore);
@@ -2339,6 +2523,7 @@ export default function App() {
   };
 
   const handleAdminClearToRoyal = () => {
+    markAdminAssistUsed();
     setCurrentScreen('play');
     setIsPaused(false);
     const royal = arrows.find((a) => a.isPrincess);
@@ -2361,6 +2546,7 @@ export default function App() {
   };
 
   const handleAdminTriggerTestCombo = () => {
+    markAdminAssistUsed();
     setCurrentScreen('play');
     setIsPaused(false);
     const playNow = getPlayClockMs();
@@ -2372,7 +2558,6 @@ export default function App() {
     };
     comboBombRef.current = nextComboState;
     setComboBombState(nextComboState);
-    setComboRemainingMs(COMBO_WINDOW_MS);
     setMaxComboRun((m) => Math.max(m, 15));
     setPraiseText('ADMIN: 15× LIGHTNING COMBO ACTIVE!');
     setTimeout(() => setPraiseText(null), 2000);
@@ -2380,6 +2565,9 @@ export default function App() {
   };
 
   const handleAdminGrantCoins = () => {
+    if (!canUseAdmin || !isAdmin) return;
+    markAdminAssistUsed();
+    adminPreviewCoinsGrantedRef.current = true;
     setCoins((c) => c + 5000);
     coinsRef.current += 5000;
     sound.playCoinDing(5);
@@ -2665,19 +2853,21 @@ export default function App() {
             </button>
           )}
 
-          <button
-            onClick={() => setIsAdmin((a) => !a)}
-            className={`min-h-[44px] px-2.5 sm:px-3 rounded-xl border text-xs font-extrabold flex items-center gap-1.5 transition-colors cursor-pointer ${
-              isAdmin
-                ? 'bg-amber-500/20 border-amber-500/60 text-amber-700 dark:text-amber-300 shadow-2xs'
-                : 'border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
-            }`}
-            title={isAdmin ? 'Admin Review Mode Enabled (Click to toggle)' : 'Enable Admin Review Mode'}
-            aria-label="Toggle Admin Review Mode"
-          >
-            <ShieldCheck size={16} className={isAdmin ? 'text-amber-500' : 'text-slate-400'} />
-            <span className="hidden sm:inline">{isAdmin ? 'Admin ON' : 'Admin'}</span>
-          </button>
+          {canUseAdmin && (
+            <button
+              onClick={() => setIsAdmin((a) => !a)}
+              className={`min-h-[44px] px-2.5 sm:px-3 rounded-xl border text-xs font-extrabold flex items-center gap-1.5 transition-colors cursor-pointer ${
+                isAdmin
+                  ? 'bg-amber-500/20 border-amber-500/60 text-amber-700 dark:text-amber-300 shadow-2xs'
+                  : 'border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
+              }`}
+              title={isAdmin ? 'Admin Review Mode Enabled (Click to toggle)' : 'Enable Admin Review Mode'}
+              aria-label="Toggle Admin Review Mode"
+            >
+              <ShieldCheck size={16} className={isAdmin ? 'text-amber-500' : 'text-slate-400'} />
+              <span className="hidden sm:inline">{isAdmin ? 'Admin ON' : 'Admin'}</span>
+            </button>
+          )}
 
           <button
             onClick={() => setIsSettingsOpen(true)}
@@ -2883,10 +3073,8 @@ export default function App() {
             maxLives={maxLives}
             arrowsRemaining={activeArrowIds.size}
             totalArrows={arrows.length}
-            elapsedSec={elapsedSec}
-            timeLeft={timeLeft}
             totalStageTime={totalStageTime}
-            parTimeSec={parTimeSec}
+            timeAlertLevel={timeAlertLevel}
             score={score}
             coins={coins}
             isCoinBouncing={isCoinBouncing}
@@ -2898,7 +3086,9 @@ export default function App() {
             rainbowModeActive={rainbowModeActive}
             blockedNotice={blockedNotice}
             combo={combo}
-            comboRemainingMs={comboRemainingMs}
+            comboLastClearMs={comboBombState.lastClearMs}
+            getPlayClockMs={getPlayClockMs}
+            isPausedOrModal={isPausedOrModal}
             awardedMilestones={comboBombState.awardedMilestones}
             activeBombCarriersCount={activeBombCarriersCount}
             hintsRemaining={hints}
@@ -2909,6 +3099,7 @@ export default function App() {
               if (isPaused) {
                 resumeGameplayWithWallClockCheck(pausedRun);
               } else {
+                setFrozenTimeLeft(timeLeftRef.current);
                 captureComboWallClockSnapshot();
                 setIsPaused(true);
               }
@@ -2933,7 +3124,7 @@ export default function App() {
           {/* Interactive Physics Board with 4-Species Textured Snakes, White Princess & In-Stage Bomb Chain FX */}
           <div
             className={`relative transition-all duration-300 rounded-2xl ${
-              (timeLeft <= totalStageTime * 0.1 || timeLeft <= 10) && timeLeft > 0
+              timeAlertLevel === 'critical'
                 ? 'ring-4 ring-rose-500/50 shadow-2xl shadow-rose-500/30'
                 : ''
             }`}
@@ -3010,7 +3201,7 @@ export default function App() {
       <PauseMenuModal
         isOpen={isPauseMenuOpen}
         stageName={stageName}
-        timeLeft={timeLeft}
+        timeLeft={frozenTimeLeft}
         lives={lives}
         snakesLeft={activeArrowIds.size}
         onResume={() => resumeGameplayWithWallClockCheck(pausedRun)}
@@ -3027,20 +3218,34 @@ export default function App() {
         isOpen={isSettingsOpen}
         isDark={isDark}
         isMuted={isMuted}
-        isAdmin={isAdmin}
+        isAdmin={canUseAdmin && isAdmin}
+        canUseAdmin={canUseAdmin}
         session={playerSession}
         onToggleTheme={() => setIsDark((d) => !d)}
         onToggleMute={() => {
           const muted = sound.toggleMute();
           setIsMuted(muted);
         }}
-        onToggleAdmin={() => setIsAdmin((a) => !a)}
+        onToggleAdmin={() => {
+          if (canUseAdmin) {
+            setIsAdmin((a) => {
+              const next = !a;
+              if (next) {
+                adminAssistUsedInRunRef.current = true;
+                activeRunIsAdminPreviewRef.current = true;
+              }
+              return next;
+            });
+          }
+        }}
         onSwitchAccount={() => {
           setAuthModalDismissible(true);
           setIsAuthModalOpen(true);
         }}
         onSignOut={async () => {
           hydratedSessionUidRef.current = null;
+          setCanUseAdmin(false);
+          setIsAdmin(false);
           await signOutPlayer();
           setPlayerSession(null);
           playerSessionRef.current = null;
@@ -3065,9 +3270,9 @@ export default function App() {
         onDismiss={() => setIsAuthModalOpen(false)}
       />
 
-      {/* Admin Testing Dock */}
+      {/* Admin Testing Dock (Server-Authorized Reviewer Only) */}
       <AdminPanel
-        isAdmin={isAdmin}
+        isAdmin={canUseAdmin && isAdmin}
         onToggleAdmin={() => setIsAdmin(false)}
         currentStageId={stageId}
         onSelectStage={(id) => launchFreshPuzzle({ mode: 'stage', stageId: id })}
@@ -3088,11 +3293,20 @@ export default function App() {
         onTriggerTestCombo={handleAdminTriggerTestCombo}
         onGrantCoins={handleAdminGrantCoins}
         unlimitedLives={unlimitedLives}
-        onToggleUnlimitedLives={() => setUnlimitedLives((u) => !u)}
+        onToggleUnlimitedLives={() => {
+          markAdminAssistUsed();
+          setUnlimitedLives((u) => !u);
+        }}
         revealFreeArrows={revealFreeArrows}
-        onToggleRevealFreeArrows={() => setRevealFreeArrows((r) => !r)}
+        onToggleRevealFreeArrows={() => {
+          markAdminAssistUsed();
+          setRevealFreeArrows((r) => !r);
+        }}
         freezeTimer={freezeTimer}
-        onToggleFreezeTimer={() => setFreezeTimer((f) => !f)}
+        onToggleFreezeTimer={() => {
+          markAdminAssistUsed();
+          setFreezeTimer((f) => !f);
+        }}
         analyticsSummary={analyticsSummary}
         adaptiveOffset={adaptiveProfile.adaptiveOffset}
         simulateAdFailure={simulateAdFailure}
@@ -3115,6 +3329,7 @@ export default function App() {
           setIsMilestoneModalOpen(true);
         }}
         onGrantTestBombs={() => {
+          markAdminAssistUsed();
           setCurrentScreen('play');
           setIsPaused(false);
           const bombTypes = ['blast', 'frost', 'mega', 'vortex', 'solar', 'lightning'] as const;
@@ -3157,7 +3372,7 @@ export default function App() {
         onSelectStage={(id) => launchFreshPuzzle({ mode: 'stage', stageId: id })}
         currentStageId={stageId}
         stageProgress={scoreCard.stageProgress || {}}
-        isAdmin={isAdmin}
+        isAdmin={canUseAdmin && isAdmin}
       />
 
       {/* Picture Silhouettes Modal */}
@@ -3182,8 +3397,8 @@ export default function App() {
         stageId={stageId}
         stageName={stageName}
         score={score}
-        stars={isVictory ? (mistakes === 0 && timeLeft >= totalStageTime * 0.3 ? 3 : mistakes <= 2 ? 2 : 1) : 0}
-        timeSec={Math.max(0.1, Math.round((totalStageTime - timeLeft) * 10) / 10)}
+        stars={isVictory ? (mistakes === 0 && frozenTimeLeft >= totalStageTime * 0.3 ? 3 : mistakes <= 2 ? 2 : 1) : 0}
+        timeSec={Math.max(0.1, Math.round((totalStageTime - frozenTimeLeft) * 10) / 10)}
         parTimeSec={totalStageTime}
         mistakes={mistakes}
         hintsUsed={hintsUsed}
@@ -3195,6 +3410,7 @@ export default function App() {
         hasNextStage={mode === 'stage' && stageId < MAX_STAGE_ID}
         isQueenStage={isQueenStage}
         queenBonusCoins={isQueenStage ? 50 : 0}
+        preCreditedHeartCoins={true}
         onNextStage={handleNextStage}
         onRestart={handleRestartStage}
         onContinueWithAd={handleContinueWithAd}
@@ -3229,6 +3445,7 @@ export default function App() {
         }
         isClaiming={isClaimingMilestone}
         claimError={milestoneClaimError}
+        isPreviewOnly={milestoneIsAdminPreview}
         onClaimMilestone={handleClaimMilestone}
         onContinue={() => {
           setIsMilestoneModalOpen(false);
@@ -3247,7 +3464,7 @@ export default function App() {
       {/* Simulated Rewarded / Interstitial Ad Modal */}
       <AdModal
         isOpen={isAdOpen}
-        isAdmin={isAdmin}
+        isAdmin={canUseAdmin && isAdmin}
         mode={adModalMode}
         rewardType={adRewardType}
         adOfferNonce={adOfferNonce}

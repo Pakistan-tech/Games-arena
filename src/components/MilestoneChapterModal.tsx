@@ -21,6 +21,7 @@ interface MilestoneChapterModalProps {
   claimedRecord: MilestoneClaimRecord | null;
   isClaiming: boolean;
   claimError: string | null;
+  isPreviewOnly?: boolean;
   onClaimMilestone: (milestoneStage: MilestoneStageId) => void;
   onContinue: () => void;
 }
@@ -32,6 +33,7 @@ export const MilestoneChapterModal: React.FC<MilestoneChapterModalProps> = ({
   claimedRecord,
   isClaiming,
   claimError,
+  isPreviewOnly = false,
   onClaimMilestone,
   onContinue
 }) => {
@@ -181,6 +183,10 @@ export const MilestoneChapterModal: React.FC<MilestoneChapterModalProps> = ({
                 <p className="text-[11px] text-slate-600 dark:text-slate-300 leading-relaxed">
                   {claimedRecord.instructions}
                 </p>
+              </div>
+            ) : isPreviewOnly ? (
+              <div className="p-3 rounded-xl bg-amber-500/15 border border-amber-400/50 text-xs font-semibold text-amber-800 dark:text-amber-200 text-center">
+                Admin Preview Mode · Real reward claims require clearing Stage {milestone.milestoneStage} cleanly on a linked account.
               </div>
             ) : (
               <button

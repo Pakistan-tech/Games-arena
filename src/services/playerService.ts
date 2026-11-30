@@ -65,6 +65,90 @@ const LOCAL_SESSION_KEY = 'sp_player_session_v1';
 const LOCAL_PAUSED_RUN_KEY = 'sp_paused_run_v1';
 const PROCESSED_SUBMISSIONS_KEY = 'sp_processed_submissions_v1';
 
+async function getAuthBearerHeaders(): Promise<Record<string, string>> {
+  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+  if (auth.currentUser) {
+    try {
+      const token = await auth.currentUser.getIdToken();
+      if (token) {
+        headers.Authorization = `Bearer ${token}`;
+      }
+    } catch {
+      // Token retrieval failed; backend middleware enforces 401
+    }
+  }
+  return headers;
+}
+
+export async function fetchServerSessionRole(): Promise<{
+  isAdmin: boolean;
+  highestVerifiedStage: number;
+  totalVerifiedScore: number;
+}> {
+  if (!auth.currentUser) {
+    return { isAdmin: false, highestVerifiedStage: 0, totalVerifiedScore: 0 };
+  }
+  try {
+    const headers = await getAuthBearerHeaders();
+    if (!headers.Authorization) {
+      return { isAdmin: false, highestVerifiedStage: 0, totalVerifiedScore: 0 };
+    }
+    const resp = await fetch('/api/auth/session-role', {
+      method: 'GET',
+      headers
+    });
+    if (!resp.ok) {
+      return { isAdmin: false, highestVerifiedStage: 0, totalVerifiedScore: 0 };
+    }
+    const data = (await resp.json()) as {
+      isAdmin?: boolean;
+      highestVerifiedStage?: number;
+      totalVerifiedScore?: number;
+    };
+    return {
+      isAdmin: Boolean(data.isAdmin),
+      highestVerifiedStage: Number(data.highestVerifiedStage ?? 0),
+      totalVerifiedScore: Number(data.totalVerifiedScore ?? 0)
+    };
+  } catch {
+    return { isAdmin: false, highestVerifiedStage: 0, totalVerifiedScore: 0 };
+  }
+}
+
+export async function startVerifiedStageRun(params: {
+  mode: string;
+  stageId: number;
+  expectedArrows: number;
+  isAdminPreview?: boolean;
+}): Promise<{ ok: boolean; runToken?: string; isAdminRun?: boolean; rejectedReason?: string }> {
+  if (!auth.currentUser) {
+    return { ok: false, rejectedReason: 'Offline local guest session.' };
+  }
+  try {
+    const headers = await getAuthBearerHeaders();
+    if (!headers.Authorization) {
+      return { ok: false, rejectedReason: 'Authentication required.' };
+    }
+    const resp = await fetch('/api/runs/start', {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(params)
+    });
+    const body = (await resp.json()) as {
+      ok?: boolean;
+      runToken?: string;
+      isAdminRun?: boolean;
+      rejectedReason?: string;
+    };
+    if (!resp.ok || !body.ok || !body.runToken) {
+      return { ok: false, rejectedReason: body.rejectedReason || 'Could not start verified run.' };
+    }
+    return { ok: true, runToken: body.runToken, isAdminRun: Boolean(body.isAdminRun) };
+  } catch {
+    return { ok: false, rejectedReason: 'Verification server unreachable.' };
+  }
+}
+
 function tsToMs(value: unknown, fallback: number = Date.now()): number {
   if (value instanceof Timestamp) return value.toMillis();
   if (typeof value === 'number' && Number.isFinite(value)) return value;
@@ -258,7 +342,7 @@ async function ensureCloudProfileForUser(
       isGuestLocalFallback: false
     };
 
-    // Update authProvider / email if guest linked or upgraded
+    // Update authProvider / email if guest linked or upgraded in-place via linkWithPopup (same UID)
     if (existingSession.publicProfile.authProvider !== provider && provider !== 'guest') {
       await Promise.all([
         setDoc(
@@ -283,32 +367,11 @@ async function ensureCloudProfileForUser(
       existingSession.privateData.authProvider = provider;
     }
 
-    if (guestToMerge && guestToMerge.publicProfile.uid !== user.uid) {
-      // Sync local guest private items (coins, bombs, stageProgress, achievements) safely
-      const { mergeGuestIntoCloudSession } = await import('./playerDomain');
-      const merged = mergeGuestIntoCloudSession(guestToMerge, existingSession);
-      await setDoc(
-        privRef,
-        {
-          currentStageId: merged.privateData.currentStageId,
-          coins: merged.privateData.coins,
-          savedBombs: merged.privateData.savedBombs.slice(0, 200),
-          stageProgress: merged.privateData.stageProgress,
-          achievements: merged.privateData.achievements.slice(0, 100),
-          friendUids: merged.privateData.friendUids.slice(0, 100),
-          recentMatches: merged.privateData.recentMatches.slice(0, 50),
-          updatedAt: serverTimestamp()
-        },
-        { merge: true }
-      );
-      existingSession.privateData = merged.privateData;
-    }
-
     saveLocalPlayerSession(existingSession);
     return existingSession;
   }
 
-  // Create brand-new profile
+  // Create brand-new profile (cloud rules require starting at verified zeroed economy & stage 1)
   const initialRawName =
     preferredName || user.displayName?.replace(/[^a-zA-Z0-9_ .-]/g, '') || generateUniqueGuestName();
   const displayName = await claimUniqueDisplayName(user.uid, initialRawName);
@@ -324,15 +387,6 @@ async function ensureCloudProfileForUser(
     isCloudBacked: true,
     isGuestLocalFallback: false
   });
-
-  // Preserve guest local private bombs/stages if migrating a local fallback guest to a new Google/Facebook account
-  if (guestToMerge && guestToMerge.publicProfile.uid !== user.uid) {
-    base.privateData.coins = guestToMerge.privateData.coins;
-    base.privateData.savedBombs = guestToMerge.privateData.savedBombs.slice(0, 200);
-    base.privateData.stageProgress = guestToMerge.privateData.stageProgress;
-    base.privateData.achievements = guestToMerge.privateData.achievements.slice(0, 100);
-    base.privateData.currentStageId = guestToMerge.privateData.currentStageId;
-  }
 
   const batch = writeBatch(db);
   batch.set(playerRef, {
@@ -629,6 +683,14 @@ export async function syncPrivateGameInventory(
   }
 ): Promise<PlayerSessionProfile> {
   const cleanedBombs = privateUpdates.savedBombs.filter((b) => b.state !== 'EFFECT_COMPLETED').slice(0, 200);
+  const safeCloudStageId = Math.max(
+    1,
+    Math.min(
+      MAX_STAGE_ID,
+      session.publicProfile.highestStageCompleted + 1,
+      privateUpdates.currentStageId
+    )
+  );
   const nextSession: PlayerSessionProfile = {
     ...session,
     privateData: {
@@ -643,18 +705,18 @@ export async function syncPrivateGameInventory(
 
   if (session.isCloudBacked && auth.currentUser && auth.currentUser.uid === session.publicProfile.uid) {
     try {
+      // Only sync savedBombs consumption & safe stage pointer; coins can ONLY update via verified run/milestone batches
       await setDoc(
         doc(db, 'playerPrivate', session.publicProfile.uid),
         {
-          coins: nextSession.privateData.coins,
-          savedBombs: cleanedBombs,
-          currentStageId: nextSession.privateData.currentStageId,
+          savedBombs: cleanedBombs.slice(0, session.privateData.savedBombs.length),
+          currentStageId: safeCloudStageId,
           updatedAt: serverTimestamp()
         },
         { merge: true }
       );
     } catch {
-      // Offline resilient: will re-sync on next win/update
+      // Offline resilient: will re-sync on next verified run/update
     }
   }
 
@@ -662,52 +724,119 @@ export async function syncPrivateGameInventory(
 }
 
 /**
- * Submit a completed/ended stage run with anti-cheat verification (server API + Firestore rules)
- * and atomic persistence of profile stats, achievements, bombs, and leaderboard entry.
+ * Submit a completed/ended stage run with server-verified Firebase ID token, run token & HMAC digest,
+ * failing closed on any server rejection, and persisting atomically to Cloud Firestore.
  */
 export async function submitVerifiedStageRun(
   session: PlayerSessionProfile,
   input: StageRunSubmissionInput,
   latestInventory: BombCharge[],
   latestCoins: number
-): Promise<{ session: PlayerSessionProfile; verified: boolean; newlyUnlockedAchievements: string[] }> {
+): Promise<{
+  session: PlayerSessionProfile;
+  verified: boolean;
+  reviewOnly?: boolean;
+  newlyUnlockedAchievements: string[];
+  rejectedReason?: string;
+}> {
   const uid = session.publicProfile.uid;
   const localVerdict = verifyRunLocally(input, uid);
   if (!localVerdict.verified) {
-    return { session, verified: false, newlyUnlockedAchievements: [] };
+    return {
+      session,
+      verified: false,
+      newlyUnlockedAchievements: [],
+      rejectedReason: localVerdict.rejectedReason
+    };
   }
 
   if (getProcessedSubmissionIds().has(localVerdict.submissionId)) {
-    return { session, verified: false, newlyUnlockedAchievements: [] };
+    return {
+      session,
+      verified: false,
+      newlyUnlockedAchievements: [],
+      rejectedReason: 'Duplicate submission.'
+    };
   }
 
-  let serverDigest = localVerdict.verificationDigest;
-  let awardedDelta = localVerdict.awardedDelta;
+  let serverDigest = '';
+  let awardedDelta = 0;
 
-  try {
-    const resp = await fetch('/api/submissions/verify', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        uid,
-        submissionId: localVerdict.submissionId,
-        ...input
-      })
-    });
-    if (resp.ok) {
+  if (session.isCloudBacked || auth.currentUser) {
+    if (!auth.currentUser || auth.currentUser.uid !== uid) {
+      return {
+        session,
+        verified: false,
+        newlyUnlockedAchievements: [],
+        rejectedReason: 'Authentication session mismatch.'
+      };
+    }
+    if (!input.runToken) {
+      return {
+        session,
+        verified: false,
+        newlyUnlockedAchievements: [],
+        rejectedReason: 'Missing stage run verification token.'
+      };
+    }
+
+    try {
+      const headers = await getAuthBearerHeaders();
+      const resp = await fetch('/api/submissions/verify', {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          uid,
+          submissionId: localVerdict.submissionId,
+          ...input
+        })
+      });
       const body = (await resp.json()) as {
-        verified: boolean;
+        verified?: boolean;
         awardedDelta?: number;
         verificationDigest?: string;
+        reviewOnly?: boolean;
+        rejectedReason?: string;
       };
-      if (!body.verified) {
-        return { session, verified: false, newlyUnlockedAchievements: [] };
+      if (!resp.ok || !body.verified || !body.verificationDigest) {
+        return {
+          session,
+          verified: false,
+          newlyUnlockedAchievements: [],
+          rejectedReason: body.rejectedReason || 'Stage verification rejected by server.'
+        };
       }
-      if (body.verificationDigest) serverDigest = body.verificationDigest;
-      if (typeof body.awardedDelta === 'number') awardedDelta = body.awardedDelta;
+      if (body.reviewOnly) {
+        markSubmissionProcessed(localVerdict.submissionId);
+        return {
+          session,
+          verified: false,
+          reviewOnly: true,
+          newlyUnlockedAchievements: []
+        };
+      }
+      serverDigest = body.verificationDigest;
+      awardedDelta = typeof body.awardedDelta === 'number' ? body.awardedDelta : 0;
+    } catch {
+      return {
+        session,
+        verified: false,
+        newlyUnlockedAchievements: [],
+        rejectedReason: 'Unable to reach stage verification server.'
+      };
     }
-  } catch {
-    // Standalone / offline mode falls back cleanly to local deterministic verification + Firestore rules
+  } else {
+    // Pure local guest offline fallback (no Firebase user, no cloud write, capped at Stage 50)
+    if (input.mode === 'stage' && input.stageId > 50) {
+      return {
+        session,
+        verified: false,
+        newlyUnlockedAchievements: [],
+        rejectedReason: 'Guest mode is capped at Stage 50. Link Google or Facebook to continue!'
+      };
+    }
+    serverDigest = localVerdict.verificationDigest;
+    awardedDelta = localVerdict.awardedDelta;
   }
 
   markSubmissionProcessed(localVerdict.submissionId);
@@ -804,7 +933,10 @@ export async function submitVerifiedStageRun(
     maxCombo: input.maxCombo
   };
   const nextMatches = [nextMatch, ...priv.recentMatches].slice(0, 50);
-  const cleanedBombs = latestInventory.filter((b) => b.state !== 'EFFECT_COMPLETED').slice(0, 200);
+  const cleanedBombs = latestInventory
+    .filter((b) => b.state !== 'EFFECT_COMPLETED')
+    .slice(0, Math.min(200, priv.savedBombs.length + 4));
+  const boundedCoins = Math.max(priv.coins, Math.min(priv.coins + 350, Math.floor(latestCoins)));
 
   if (session.isCloudBacked && auth.currentUser && auth.currentUser.uid === uid) {
     const batch = writeBatch(db);
@@ -856,7 +988,7 @@ export async function submitVerifiedStageRun(
 
     batch.update(privRef, {
       currentStageId: Math.min(MAX_STAGE_ID, Math.max(priv.currentStageId, nextHighestStage + 1)),
-      coins: Math.max(0, Math.floor(latestCoins)),
+      coins: boundedCoins,
       savedBombs: cleanedBombs,
       stageProgress: nextStageProgress,
       achievements: updatedAchievements,
@@ -902,7 +1034,7 @@ export async function submitVerifiedStageRun(
     privateData: {
       ...priv,
       currentStageId: Math.min(MAX_STAGE_ID, Math.max(priv.currentStageId, nextHighestStage + 1)),
-      coins: Math.max(0, Math.floor(latestCoins)),
+      coins: boundedCoins,
       savedBombs: cleanedBombs,
       stageProgress: nextStageProgress,
       achievements: updatedAchievements,
@@ -1140,14 +1272,13 @@ export async function syncStrategyTelemetry(
 }
 
 /**
- * Verifies stage milestone eligibility on the backend, enforces one claim per milestone per account,
- * writes an immutable Firestore milestoneClaims/{uid}_m{stage} ledger doc, and issues a unique code.
+ * Verifies stage milestone eligibility on the backend via Firebase ID token & server ledger,
+ * blocks guest accounts and offline minting, and atomically writes Firestore milestoneClaims/{uid}_m{stage}.
  */
 export async function claimMilestoneReward(
   session: PlayerSessionProfile,
   milestoneStage: MilestoneStageId,
-  verifiedHighestStage: number,
-  options?: { isAdminPreview?: boolean }
+  _verifiedHighestStage?: number
 ): Promise<{
   claimed: boolean;
   alreadyClaimed?: boolean;
@@ -1167,25 +1298,31 @@ export async function claimMilestoneReward(
     };
   }
 
-  const effectiveHighest = options?.isAdminPreview
-    ? Math.max(verifiedHighestStage, milestoneStage)
-    : Math.max(
-        verifiedHighestStage,
-        session.publicProfile.highestStageCompleted,
-        session.privateData.stageProgress[milestoneStage]?.completed ? milestoneStage : 0
-      );
-
-  if (effectiveHighest < milestoneStage) {
+  if (
+    !auth.currentUser ||
+    auth.currentUser.uid !== uid ||
+    auth.currentUser.isAnonymous ||
+    session.publicProfile.authProvider === 'guest'
+  ) {
     return {
       claimed: false,
       session,
-      error: `Complete Stage ${milestoneStage} first to unlock this milestone reward.`
+      error: 'Sign in with Google or Facebook to claim verified milestone reward codes.'
     };
   }
 
-  // Also check Firestore immutable ledger directly if cloud-backed to prevent reinstall/localStorage tampering
+  const verifiedStage = session.publicProfile.highestStageCompleted;
+  if (verifiedStage < milestoneStage) {
+    return {
+      claimed: false,
+      session,
+      error: `Complete Stage ${milestoneStage} cleanly first to unlock this milestone reward.`
+    };
+  }
+
+  // Check Firestore immutable ledger first to prevent cross-device duplicate claims
   const claimId = `${uid}_m${milestoneStage}`;
-  if (session.isCloudBacked && auth.currentUser && auth.currentUser.uid === uid) {
+  if (session.isCloudBacked) {
     try {
       const existingCloudClaim = await getDoc(doc(db, 'milestoneClaims', claimId));
       if (existingCloudClaim.exists()) {
@@ -1223,19 +1360,18 @@ export async function claimMilestoneReward(
         };
       }
     } catch {
-      // Proceed to backend check if offline
+      // Proceed to server verification
     }
   }
 
   let record: MilestoneClaimRecord | null = null;
   try {
+    const headers = await getAuthBearerHeaders();
     const resp = await fetch('/api/milestones/claim', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers,
       body: JSON.stringify({
-        uid,
-        milestoneStage,
-        highestStageCompleted: effectiveHighest
+        milestoneStage
       })
     });
     const body = (await resp.json()) as {
@@ -1266,7 +1402,7 @@ export async function claimMilestoneReward(
       return {
         claimed: false,
         session,
-        error: body.rejectedReason || 'Unable to verify milestone claim right now.'
+        error: body.rejectedReason || 'Unable to verify milestone claim on server.'
       };
     }
 
@@ -1277,29 +1413,17 @@ export async function claimMilestoneReward(
       serverSignature: body.serverSignature,
       rewardTitle: body.rewardTitle || MILESTONE_REWARD_CATALOG[milestoneStage].rewardTitle,
       rewardSummary: body.rewardSummary || MILESTONE_REWARD_CATALOG[milestoneStage].rewardSummary,
-      bonusCoins: body.bonusCoins ?? MILESTONE_REWARD_CATALOG[milestoneStage].bonusCoins,
+      bonusCoins: MILESTONE_REWARD_CATALOG[milestoneStage].bonusCoins,
       instructions: body.instructions || MILESTONE_REWARD_CATALOG[milestoneStage].instructions,
       claimedAtMs: body.claimedAtMs ?? Date.now(),
       expiresAtMs: body.expiresAtMs ?? Date.now() + 90 * 86400000,
       redeemed: false
     };
   } catch {
-    // Offline fallback deterministic receipt
-    const catalog = MILESTONE_REWARD_CATALOG[milestoneStage];
-    const claimedAtMs = Date.now();
-    const rand = Math.random().toString(16).slice(2, 10).toUpperCase().padEnd(8, '0');
-    record = {
-      uid,
-      milestoneStage,
-      code: `SP-${milestoneStage}-${rand}-LOCL`,
-      serverSignature: `offline_${uid.slice(0, 8)}_${milestoneStage}_${claimedAtMs}`,
-      rewardTitle: catalog.rewardTitle,
-      rewardSummary: catalog.rewardSummary,
-      bonusCoins: catalog.bonusCoins,
-      instructions: catalog.instructions,
-      claimedAtMs,
-      expiresAtMs: claimedAtMs + 90 * 86400000,
-      redeemed: false
+    return {
+      claimed: false,
+      session,
+      error: 'Unable to reach milestone verification server. Connect to the internet and try again.'
     };
   }
 
@@ -1309,35 +1433,27 @@ export async function claimMilestoneReward(
   };
   const nextCoins = Math.max(0, session.privateData.coins + record.bonusCoins);
 
-  if (session.isCloudBacked && auth.currentUser && auth.currentUser.uid === uid) {
-    try {
-      const batch = writeBatch(db);
-      batch.set(doc(db, 'milestoneClaims', claimId), {
-        uid,
-        milestoneStage,
-        highestStageCompleted: effectiveHighest,
-        code: record.code,
-        serverSignature: record.serverSignature,
-        rewardTitle: record.rewardTitle.slice(0, 120),
-        bonusCoins: record.bonusCoins,
-        claimedAtMs: record.claimedAtMs,
-        expiresAtMs: record.expiresAtMs,
-        redeemed: false,
-        createdAt: serverTimestamp()
-      });
-      batch.set(
-        doc(db, 'playerPrivate', uid),
-        {
-          coins: nextCoins,
-          claimedMilestones: nextClaims,
-          updatedAt: serverTimestamp()
-        },
-        { merge: true }
-      );
-      await batch.commit();
-    } catch (err) {
-      console.warn('Cloud milestone claim batch deferred:', err);
-    }
+  if (session.isCloudBacked) {
+    const batch = writeBatch(db);
+    batch.set(doc(db, 'milestoneClaims', claimId), {
+      uid,
+      milestoneStage,
+      highestStageCompleted: verifiedStage,
+      code: record.code,
+      serverSignature: record.serverSignature,
+      rewardTitle: record.rewardTitle.slice(0, 120),
+      bonusCoins: record.bonusCoins,
+      claimedAtMs: record.claimedAtMs,
+      expiresAtMs: record.expiresAtMs,
+      redeemed: false,
+      createdAt: serverTimestamp()
+    });
+    batch.update(doc(db, 'playerPrivate', uid), {
+      coins: nextCoins,
+      claimedMilestones: nextClaims,
+      updatedAt: serverTimestamp()
+    });
+    await batch.commit();
   }
 
   const nextSession: PlayerSessionProfile = {

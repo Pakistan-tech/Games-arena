@@ -135,6 +135,7 @@ export interface AchievementDefinition {
 
 export interface StageRunSubmissionInput {
   submissionId?: string;
+  runToken?: string;
   mode: GameMode;
   stageId: number;
   stageName: string;
@@ -148,6 +149,7 @@ export interface StageRunSubmissionInput {
   maxCombo: number;
   bombsCollectedDelta: number;
   bombsUsedDelta: number;
+  coinsEarnedInRun?: number;
 }
 
 export interface VerificationResult {
@@ -155,10 +157,12 @@ export interface VerificationResult {
   submissionId: string;
   awardedDelta: number;
   verificationDigest: string;
+  reviewOnly?: boolean;
   rejectedReason?: string;
 }
 
 export interface PausedRunState {
+  runToken?: string;
   mode: GameMode;
   stageId: number;
   stageName: string;

@@ -30,6 +30,7 @@ interface VictoryModalProps {
   wonByPrincess?: boolean;
   isQueenStage?: boolean;
   queenBonusCoins?: number;
+  preCreditedHeartCoins?: boolean;
 }
 
 export const VictoryModal: React.FC<VictoryModalProps> = ({
@@ -57,7 +58,8 @@ export const VictoryModal: React.FC<VictoryModalProps> = ({
   onAddCoins,
   wonByPrincess = false,
   isQueenStage = false,
-  queenBonusCoins = 0
+  queenBonusCoins = 0,
+  preCreditedHeartCoins = false
 }) => {
   // Choreographed step sequence (0.0s -> 0.35s -> 0.85s -> 1.45s -> 1.95s)
   const [seqStep, setSeqStep] = useState<number>(0);
@@ -147,7 +149,7 @@ export const VictoryModal: React.FC<VictoryModalProps> = ({
           setConvertedHeartCount(h);
           sound.playHeartToCoin(h - 1);
           sound.haptic(15);
-          if (onAddCoinsRef.current) onAddCoinsRef.current(5);
+          if (!preCreditedHeartCoins && onAddCoinsRef.current) onAddCoinsRef.current(5);
         }, (h - 1) * 200);
         timeoutIds.push(heartSubId);
       }
@@ -166,7 +168,7 @@ export const VictoryModal: React.FC<VictoryModalProps> = ({
       timeoutIds.forEach((id) => window.clearTimeout(id));
       intervalIds.forEach((id) => window.clearInterval(id));
     };
-  }, [isOpen, won, stageId, score, stars, livesRemaining, isQueenStage]);
+  }, [isOpen, won, stageId, score, stars, livesRemaining, isQueenStage, preCreditedHeartCoins]);
 
   if (!isOpen) return null;
 

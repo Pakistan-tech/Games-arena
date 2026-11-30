@@ -239,14 +239,30 @@ function genCandidate(
   const own = new Int16Array(N).fill(-1);
   const A: Arrow[] = [];
 
-  const nb = (k: number, d: number): number => {
-    const x = (k % w) + D[d][0];
-    const y = ((k / w) | 0) + D[d][1];
-    return x < 0 || y < 0 || x >= w || y >= h ? -1 : y * w + x;
-  };
+  // Precompute cell coordinates and 4-neighbor lookup table once per candidate (eliminates millions of %, /, branch ops)
+  const cellX = new Int16Array(N);
+  const cellY = new Int16Array(N);
+  const nbTable = new Int32Array(N * 4);
+  for (let k = 0; k < N; k++) {
+    const x = k % w;
+    const y = (k / w) | 0;
+    cellX[k] = x;
+    cellY[k] = y;
+    const base = k << 2;
+    nbTable[base] = y > 0 ? k - w : -1;
+    nbTable[base + 1] = x + 1 < w ? k + 1 : -1;
+    nbTable[base + 2] = y + 1 < h ? k + w : -1;
+    nbTable[base + 3] = x > 0 ? k - 1 : -1;
+  }
+
+  const nb = (k: number, d: number): number => nbTable[(k << 2) + d];
 
   const dirOf = (a: number, b: number): number => {
-    for (let d = 0; d < 4; d++) if (nb(a, d) === b) return d;
+    const base = a << 2;
+    if (nbTable[base] === b) return 0;
+    if (nbTable[base + 1] === b) return 1;
+    if (nbTable[base + 2] === b) return 2;
+    if (nbTable[base + 3] === b) return 3;
     return -1;
   };
 
@@ -263,6 +279,15 @@ function genCandidate(
   }
   const boardMidX = mc === N ? (w - 1) * 0.5 : mx0 / (mc || 1);
   const boardMidY = mc === N ? (h - 1) * 0.5 : my0 / (mc || 1);
+
+  const invW = 1 / Math.max(1, w);
+  const invH = 1 / Math.max(1, h);
+  const centerDistNorm = new Float32Array(N);
+  for (let k = 0; k < N; k++) {
+    const dx = (cellX[k] - boardMidX) * invW;
+    const dy = (cellY[k] - boardMidY) * invH;
+    centerDistNorm[k] = Math.sqrt(dx * dx + dy * dy);
+  }
 
   // 1. Place the Royal Snake FIRST in the MIDDLE of the board
   // Regular stages: 3-cell straight Princess; Every 10th stage (Queen): larger 5-cell (fallback 4 or 3) straight Queen
@@ -388,18 +413,29 @@ function genCandidate(
   const walkStamp = new Int32Array(N);
   let stampSeq = 1;
 
-  // Measure clear ray length from head k in direction d (must touch NO own[] or active walk)
-  const inspectRay = (k: number, d: number, activeStamp: number): { ok: boolean; totalLen: number; validLen: number } => {
+  // Zero-allocation clear-ray check from head k in direction d (must touch NO own[] or active walk)
+  let rayOk = false;
+  let rayTotalLen = 0;
+  let rayValidLen = 0;
+  const inspectRayMut = (k: number, d: number, activeStamp: number): boolean => {
     let totalLen = 0;
     let validLen = 0;
-    for (let c = nb(k, d); c >= 0; c = nb(c, d)) {
+    let c = nbTable[(k << 2) + d];
+    while (c >= 0) {
       if (own[c] >= 0 || walkStamp[c] === activeStamp) {
-        return { ok: false, totalLen: 0, validLen: 0 };
+        rayOk = false;
+        rayTotalLen = 0;
+        rayValidLen = 0;
+        return false;
       }
       totalLen++;
       if (validMask[c]) validLen++;
+      c = nbTable[(c << 2) + d];
     }
-    return { ok: true, totalLen, validLen };
+    rayOk = true;
+    rayTotalLen = totalLen;
+    rayValidLen = validLen;
+    return true;
   };
 
   const minLine = Math.max(3, Math.min(7, Math.floor(Math.min(w, h) * 0.24)));
@@ -475,7 +511,11 @@ function genCandidate(
       if (z >= 0 && own[z] >= 0) hugs++;
     }
 
-    let best: WalkResult | null = null;
+    let bestLen = 0;
+    let bestRev = false;
+    let bestDir: Direction = 0;
+    let bestSc = -1e18;
+    let bestHitsChain = false;
 
     const evaluateCurrentWalk = () => {
       const m = p.length;
@@ -484,58 +524,58 @@ function genCandidate(
       const dA = dirOf(p[m - 2], p[m - 1]);
       const dB = dirOf(p[1], p[0]);
 
-      const rayA = dA >= 0 ? inspectRay(p[m - 1], dA, walkId) : { ok: false, totalLen: 0, validLen: 0 };
-      const rayB = dB >= 0 ? inspectRay(p[0], dB, walkId) : { ok: false, totalLen: 0, validLen: 0 };
+      const okA = dA >= 0 ? inspectRayMut(p[m - 1], dA, walkId) : false;
+      const totA = rayTotalLen;
+      const valA = rayValidLen;
+
+      const okB = dB >= 0 ? inspectRayMut(p[0], dB, walkId) : false;
+      const totB = rayTotalLen;
+      const valB = rayValidLen;
+
+      if (!okA && !okB) return;
 
       let chosenRev = false;
       let chosenDir: Direction = 0;
       let chosenRayLen = 0;
       let chosenValidRay = 0;
-      let hasValidEnd = false;
 
-      const scoreEnd = (ray: { ok: boolean; totalLen: number; validLen: number }) => {
-        if (!ray.ok) return -1e9;
-        const meetsMin = ray.totalLen >= minLine ? 1 : 0;
-        // Prefer heads whose line is >= minLine so they point into the board and can be blocked by later snakes
-        return meetsMin * 1000 + Math.min(12, ray.validLen) * 18 + Math.min(12, ray.totalLen) * 6;
+      const scoreEnd = (ok: boolean, totalLen: number, validLen: number) => {
+        if (!ok) return -1e9;
+        const meetsMin = totalLen >= minLine ? 1 : 0;
+        return meetsMin * 1000 + Math.min(12, validLen) * 18 + Math.min(12, totalLen) * 6;
       };
 
-      const scA = scoreEnd(rayA);
-      const scB = scoreEnd(rayB);
+      const scA = scoreEnd(okA, totA, valA);
+      const scB = scoreEnd(okB, totB, valB);
 
-      if (rayA.ok && rayB.ok) {
-        hasValidEnd = true;
+      if (okA && okB) {
         if (Math.abs(scA - scB) < 4 && R() < 0.5) {
           chosenRev = true;
           chosenDir = dB as Direction;
-          chosenRayLen = rayB.totalLen;
-          chosenValidRay = rayB.validLen;
+          chosenRayLen = totB;
+          chosenValidRay = valB;
         } else if (scB > scA) {
           chosenRev = true;
           chosenDir = dB as Direction;
-          chosenRayLen = rayB.totalLen;
-          chosenValidRay = rayB.validLen;
+          chosenRayLen = totB;
+          chosenValidRay = valB;
         } else {
           chosenRev = false;
           chosenDir = dA as Direction;
-          chosenRayLen = rayA.totalLen;
-          chosenValidRay = rayA.validLen;
+          chosenRayLen = totA;
+          chosenValidRay = valA;
         }
-      } else if (rayA.ok) {
-        hasValidEnd = true;
+      } else if (okA) {
         chosenRev = false;
         chosenDir = dA as Direction;
-        chosenRayLen = rayA.totalLen;
-        chosenValidRay = rayA.validLen;
-      } else if (rayB.ok) {
-        hasValidEnd = true;
+        chosenRayLen = totA;
+        chosenValidRay = valA;
+      } else {
         chosenRev = true;
         chosenDir = dB as Direction;
-        chosenRayLen = rayB.totalLen;
-        chosenValidRay = rayB.validLen;
+        chosenRayLen = totB;
+        chosenValidRay = valB;
       }
-
-      if (!hasValidEnd) return;
 
       // Length satisfaction
       const lenReward = m >= mn ? m * 10 : m >= minRequiredLen ? m * 4 - 40 : m * 2 - 120;
@@ -553,27 +593,30 @@ function genCandidate(
       const coilReward = turns * 14 + hugs * 11;
 
       const totalSc = lenReward + lineReward + princessReward + chainReward + coilReward;
-      if (!best || totalSc > best.sc) {
-        best = {
-          p: [...p],
-          rev: chosenRev,
-          dir: chosenDir,
-          sc: totalSc,
-          hitsChain: pRayHits > 0 || cRayHits > 0
-        };
+      if (bestLen === 0 || totalSc > bestSc) {
+        bestLen = m;
+        bestRev = chosenRev;
+        bestDir = chosenDir;
+        bestSc = totalSc;
+        bestHitsChain = pRayHits > 0 || cRayHits > 0;
       }
     };
+
+    const csDir = new Int8Array(4);
+    const csCell = new Int32Array(4);
+    const csWt = new Float64Array(4);
 
     for (;;) {
       evaluateCurrentWalk();
       if (p.length >= targetLen) break;
 
       const e = p[p.length - 1];
-      const cs: Array<[number, number, number]> = [];
+      let csLen = 0;
       let tw = 0;
+      const eBase = e << 2;
 
       for (let d = 0; d < 4; d++) {
-        const c = nb(e, d);
+        const c = nbTable[eBase + d];
         if (c < 0 || !validMask[c] || own[c] >= 0 || walkStamp[c] === walkId) continue;
 
         // 1. Bias to turn often (instead of going straight)
@@ -582,14 +625,14 @@ function genCandidate(
         // 2. Bias to hug cells next to already-placed snakes so snakes coil around each other
         let adjOccupied = 0;
         let adjFree = 0;
+        const cBase = c << 2;
         for (let nd = 0; nd < 4; nd++) {
-          const zn = nb(c, nd);
+          const zn = nbTable[cBase + nd];
           if (zn < 0) continue;
           if (own[zn] >= 0) adjOccupied++;
           else if (validMask[zn] && walkStamp[zn] !== walkId) adjFree++;
         }
         wt *= 1 + adjOccupied * coilBiasWt;
-        // Slight penalty for pinching off dead-end singletons
         if (adjFree === 0 && p.length + 1 < mn) wt *= 0.35;
 
         // 3. Bias crossing Princess exit line (without hogging multiple cells along it)
@@ -602,32 +645,33 @@ function genCandidate(
             wt *= 0.6;
           }
         } else if (chainRayMask[c]) {
-          // Bias stepping onto chain rays so this snake enters the Princess blocker chain
           wt *= cRayHits === 0 ? 5.5 : 1.4;
         }
 
         // Slight inward bias when near minLen so head ends point inward with ray >= minLine
         if (p.length + 1 >= minRequiredLen) {
-          const rCheck = inspectRay(c, d, walkId);
-          if (rCheck.ok && rCheck.totalLen >= minLine) wt *= minLineBonusWt;
+          if (inspectRayMut(c, d, walkId) && rayTotalLen >= minLine) wt *= minLineBonusWt;
         }
 
-        cs.push([d, c, wt]);
+        csDir[csLen] = d;
+        csCell[csLen] = c;
+        csWt[csLen] = wt;
+        csLen++;
         tw += wt;
       }
 
-      if (!cs.length || tw <= 0) break;
+      if (csLen === 0 || tw <= 0) break;
       let r = R() * tw;
-      let chosen = cs[0];
-      for (const item of cs) {
-        r -= item[2];
+      let chosenIdx = 0;
+      for (let i = 0; i < csLen; i++) {
+        r -= csWt[i];
         if (r <= 0) {
-          chosen = item;
+          chosenIdx = i;
           break;
         }
       }
-
-      const [nextDir, nextCell] = chosen;
+      const nextDir = csDir[chosenIdx];
+      const nextCell = csCell[chosenIdx];
       if (last >= 0 && nextDir !== last) turns++;
       for (let nd = 0; nd < 4; nd++) {
         const zn = nb(nextCell, nd);
@@ -642,27 +686,35 @@ function genCandidate(
     }
 
     evaluateCurrentWalk();
-    const chosenWalk = best as WalkResult | null;
-    if (!chosenWalk) return null;
+    if (bestLen < 2) return null;
+    const chosenSlice = p.slice(0, bestLen);
 
     // Penalize creating isolated 1-cell pockets around chosen walk
     const finalWalkId = ++stampSeq;
-    for (const k of chosenWalk.p) walkStamp[k] = finalWalkId;
+    for (let i = 0; i < chosenSlice.length; i++) walkStamp[chosenSlice[i]] = finalWalkId;
     let dang = 0;
-    for (const k of chosenWalk.p) {
+    for (let i = 0; i < chosenSlice.length; i++) {
+      const k = chosenSlice[i];
+      const kBase = k << 2;
       for (let d = 0; d < 4; d++) {
-        const c = nb(k, d);
+        const c = nbTable[kBase + d];
         if (c < 0 || !validMask[c] || own[c] >= 0 || walkStamp[c] === finalWalkId) continue;
         let openNbrs = 0;
+        const cBase = c << 2;
         for (let e = 0; e < 4; e++) {
-          const z = nb(c, e);
+          const z = nbTable[cBase + e];
           if (z >= 0 && validMask[z] && own[z] < 0 && walkStamp[z] !== finalWalkId) openNbrs++;
         }
         if (openNbrs < 1) dang++;
       }
     }
-    chosenWalk.sc -= dang * 32;
-    return chosenWalk;
+    return {
+      p: chosenSlice,
+      rev: bestRev,
+      dir: bestDir,
+      sc: bestSc - dang * 32,
+      hitsChain: bestHitsChain
+    };
   };
 
   const tryPlaceFromSeed = (s: number, attempts: number, crossPrincessPhase: boolean): boolean => {
@@ -739,8 +791,7 @@ function genCandidate(
       } else if (hasSnakeNbr) {
         hugFrontier.push(k);
       } else {
-        const dist = Math.hypot(((k % w) - boardMidX) / w, (((k / w) | 0) - boardMidY) / h);
-        centerRest.push([k, dist + R() * 0.03]);
+        centerRest.push([k, centerDistNorm[k] + R() * 0.03]);
       }
     }
 
@@ -827,9 +878,16 @@ export function generateGuaranteedPuzzle(
   const startMs = typeof performance !== 'undefined' ? performance.now() : Date.now();
 
   for (let i = 0; i < maxCandidates; i++) {
-    // Bound worst-case wall time on huge 36x48 grids once we already have strong valid candidates
+    // Bound worst-case wall time on huge 32x43+ grids once strong threshold-meeting candidates exist
     const nowMs = typeof performance !== 'undefined' ? performance.now() : Date.now();
-    if (i >= 18 && bestResult && bestResult.fitScore >= 100000 && nowMs - startMs > 320) {
+    if (
+      bestResult &&
+      bestResult.fitScore >= 100000 &&
+      ((i >= 18 && nowMs - startMs > 320) || (i >= 6 && nowMs - startMs > 550))
+    ) {
+      break;
+    }
+    if (i >= 10 && bestResult && nowMs - startMs > 950) {
       break;
     }
 
@@ -981,7 +1039,12 @@ export const MYTHIC_DRAGON = MYTHIC_DRAGON_SHAPE;
 
 export const PICTURE_SHAPES: PictureShape[] = Object.values(EVEN_STAGE_SHAPES);
 
+const rasterCache = new WeakMap<PictureShape, Uint8Array>();
+
 export function raster(sh: PictureShape): Uint8Array {
+  const cached = rasterCache.get(sh);
+  if (cached) return cached;
+
   const m = new Uint8Array(sh.w * sh.h);
   const ins = (o: (string | number)[], x: number, y: number) => {
     const t = String(o[0]).replace("-", "");
@@ -1008,6 +1071,7 @@ export function raster(sh: PictureShape): Uint8Array {
       m[y * sh.w + x] = v;
     }
   }
+  rasterCache.set(sh, m);
   return m;
 }
 

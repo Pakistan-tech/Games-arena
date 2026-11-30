@@ -8,6 +8,7 @@ interface SettingsModalProps {
   isDark: boolean;
   isMuted: boolean;
   isAdmin: boolean;
+  canUseAdmin?: boolean;
   session: PlayerSessionProfile | null;
   onToggleTheme: () => void;
   onToggleMute: () => void;
@@ -22,6 +23,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   isDark,
   isMuted,
   isAdmin,
+  canUseAdmin = false,
   session,
   onToggleTheme,
   onToggleMute,
@@ -84,32 +86,34 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             </span>
           </button>
 
-          {/* Admin Review Access Toggle */}
-          <button
-            onClick={onToggleAdmin}
-            className="w-full min-h-[52px] px-4 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/50 flex items-center justify-between cursor-pointer"
-          >
-            <div className="flex items-center gap-3 text-left">
-              <ShieldCheck size={18} className={isAdmin ? 'text-amber-500' : 'text-slate-400'} />
-              <div>
-                <div className="text-sm font-bold text-slate-800 dark:text-slate-200">
-                  Admin Review Access
-                </div>
-                <div className="text-[11px] text-slate-500 dark:text-slate-400">
-                  Unlock all 2,000 stages, Queen bosses &amp; feature simulators
+          {/* Admin Review Access Toggle (Visible only to server-verified admin account) */}
+          {canUseAdmin && (
+            <button
+              onClick={onToggleAdmin}
+              className="w-full min-h-[52px] px-4 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/50 flex items-center justify-between cursor-pointer"
+            >
+              <div className="flex items-center gap-3 text-left">
+                <ShieldCheck size={18} className={isAdmin ? 'text-amber-500' : 'text-slate-400'} />
+                <div>
+                  <div className="text-sm font-bold text-slate-800 dark:text-slate-200">
+                    Admin Review Access
+                  </div>
+                  <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                    Unlock all 2,000 stages, Queen bosses &amp; feature simulators
+                  </div>
                 </div>
               </div>
-            </div>
-            <span
-              className={`text-xs font-mono font-extrabold px-2 py-0.5 rounded-md ${
-                isAdmin
-                  ? 'bg-amber-500/20 text-amber-600 dark:text-amber-400'
-                  : 'text-slate-600 dark:text-slate-300'
-              }`}
-            >
-              {isAdmin ? 'ENABLED' : 'OFF'}
-            </span>
-          </button>
+              <span
+                className={`text-xs font-mono font-extrabold px-2 py-0.5 rounded-md ${
+                  isAdmin
+                    ? 'bg-amber-500/20 text-amber-600 dark:text-amber-400'
+                    : 'text-slate-600 dark:text-slate-300'
+                }`}
+              >
+                {isAdmin ? 'ENABLED' : 'OFF'}
+              </span>
+            </button>
+          )}
         </div>
 
         {/* Install on Android / Device */}

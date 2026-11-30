@@ -283,6 +283,90 @@ export function buildSmoothSpine(
   return poly;
 }
 
+export interface CachedSpineGeometry {
+  pts: Array<[number, number]>;
+  cumLen: Float32Array;
+  totalLen: number;
+  nx: Float32Array;
+  ny: Float32Array;
+}
+
+/**
+ * Precompute rounded spine + cumulative arc lengths + unit normals once per snake layout.
+ */
+export function buildCachedSpineGeometry(
+  rawPts: Array<[number, number]>,
+  cornerRadius: number,
+  sampleStepPx: number = 6
+): CachedSpineGeometry {
+  const pts = buildSmoothSpine(rawPts, cornerRadius, sampleStepPx);
+  const n = pts.length;
+  const cumLen = new Float32Array(n);
+  const nx = new Float32Array(n);
+  const ny = new Float32Array(n);
+
+  let totalLen = 0;
+  for (let i = 1; i < n; i++) {
+    const dx = pts[i][0] - pts[i - 1][0];
+    const dy = pts[i][1] - pts[i - 1][1];
+    totalLen += Math.sqrt(dx * dx + dy * dy);
+    cumLen[i] = totalLen;
+  }
+
+  for (let i = 0; i < n; i++) {
+    const prev = pts[i > 0 ? i - 1 : 0];
+    const next = pts[i + 1 < n ? i + 1 : n - 1];
+    const tx = next[0] - prev[0];
+    const ty = next[1] - prev[1];
+    const m = Math.sqrt(tx * tx + ty * ty) || 1;
+    nx[i] = -ty / m;
+    ny[i] = tx / m;
+  }
+
+  return { pts, cumLen, totalLen, nx, ny };
+}
+
+/**
+ * Apply subtle living crawl / breathing wave using precomputed spine arc lengths & normals (zero Math.hypot per frame).
+ */
+export function applyCrawlUndulationCached(
+  cached: CachedSpineGeometry,
+  timeSec: number,
+  snakeId: number,
+  amplitudePx: number,
+  speed: number = 3.2,
+  wavelengthPx: number = 44,
+  offsetX: number = 0,
+  offsetY: number = 0
+): Array<[number, number]> {
+  const { pts, cumLen, totalLen, nx, ny } = cached;
+  const n = pts.length;
+  if (n < 3 || amplitudePx <= 0.05 || totalLen < 1) {
+    if (offsetX === 0 && offsetY === 0) return pts;
+    const shifted = new Array<[number, number]>(n);
+    for (let i = 0; i < n; i++) {
+      shifted[i] = [pts[i][0] + offsetX, pts[i][1] + offsetY];
+    }
+    return shifted;
+  }
+
+  const lenScale = Math.min(1, totalLen / 46);
+  const twoPiOverLambda = (Math.PI * 2) / wavelengthPx;
+  const phaseShift = snakeId * 1.9 - timeSec * speed;
+  const invTotal = 1 / totalLen;
+  const out = new Array<[number, number]>(n);
+
+  for (let i = 0; i < n; i++) {
+    const accum = cumLen[i];
+    const u = accum * invTotal;
+    const env = u < 0.88 ? Math.sin(Math.min(1, u / 0.85) * Math.PI) : 0;
+    const wave = Math.sin(accum * twoPiOverLambda + phaseShift) * amplitudePx * lenScale * env;
+    out[i] = [pts[i][0] + offsetX + nx[i] * wave, pts[i][1] + offsetY + ny[i] * wave];
+  }
+
+  return out;
+}
+
 /**
  * Apply subtle living crawl / breathing wave along spine normals.
  * Envelopes down near the head so head stays locked cleanly to heading.
@@ -297,40 +381,43 @@ export function applyCrawlUndulation(
 ): Array<[number, number]> {
   if (spine.length < 3 || amplitudePx <= 0.05) return spine;
 
-  const out: Array<[number, number]> = [];
+  const n = spine.length;
+  const out = new Array<[number, number]>(n);
   let accum = 0;
 
   let totalLen = 0;
-  for (let i = 1; i < spine.length; i++) {
-    totalLen += Math.hypot(spine[i][0] - spine[i - 1][0], spine[i][1] - spine[i - 1][1]);
+  for (let i = 1; i < n; i++) {
+    const dx = spine[i][0] - spine[i - 1][0];
+    const dy = spine[i][1] - spine[i - 1][1];
+    totalLen += Math.sqrt(dx * dx + dy * dy);
   }
   if (totalLen < 1) return spine;
 
   // Keep short snakes subtle so head & tail never jitter off alignment
   const lenScale = Math.min(1, totalLen / 46);
+  const twoPiOverLambda = (Math.PI * 2) / wavelengthPx;
+  const phaseShift = snakeId * 1.9 - timeSec * speed;
 
-  for (let i = 0; i < spine.length; i++) {
+  for (let i = 0; i < n; i++) {
     if (i > 0) {
-      accum += Math.hypot(spine[i][0] - spine[i - 1][0], spine[i][1] - spine[i - 1][1]);
+      const dx = spine[i][0] - spine[i - 1][0];
+      const dy = spine[i][1] - spine[i - 1][1];
+      accum += Math.sqrt(dx * dx + dy * dy);
     }
-    const prev = spine[Math.max(0, i - 1)];
-    const next = spine[Math.min(spine.length - 1, i + 1)];
+    const prev = spine[i > 0 ? i - 1 : 0];
+    const next = spine[i + 1 < n ? i + 1 : n - 1];
     const tx = next[0] - prev[0];
     const ty = next[1] - prev[1];
-    const m = Math.hypot(tx, ty) || 1;
-    const nx = -ty / m;
-    const ny = tx / m;
+    const m = Math.sqrt(tx * tx + ty * ty) || 1;
+    const nxv = -ty / m;
+    const nyv = tx / m;
 
     const u = accum / totalLen;
     // Envelope: gentle at tail, peaks mid-body, zero at head
-    const env = Math.sin(Math.min(1, u / 0.85) * Math.PI) * (u < 0.88 ? 1 : 0);
-    const wave =
-      Math.sin((accum / wavelengthPx) * Math.PI * 2 - timeSec * speed + snakeId * 1.9) *
-      amplitudePx *
-      lenScale *
-      env;
+    const env = u < 0.88 ? Math.sin(Math.min(1, u / 0.85) * Math.PI) : 0;
+    const wave = Math.sin(accum * twoPiOverLambda + phaseShift) * amplitudePx * lenScale * env;
 
-    out.push([spine[i][0] + nx * wave, spine[i][1] + ny * wave]);
+    out[i] = [spine[i][0] + nxv * wave, spine[i][1] + nyv * wave];
   }
 
   return out;
@@ -455,69 +542,78 @@ function drawPrincessSnake(ctx: CanvasRenderingContext2D, opts: DrawSnakeOptions
   }
   ctx.restore();
 
-  // 2. Royal Glow along complete silhouette
+  // 2. Royal Glow along complete silhouette (zero shadowBlur for locked 60fps on Android WebView)
   ctx.save();
-  if (isBlockerPulse || isRecoil) {
-    ctx.shadowColor = '#f59e0b';
-    ctx.shadowBlur = 18;
-  } else if (isHint) {
-    ctx.shadowColor = '#3b82f6';
-    ctx.shadowBlur = 18;
-  } else if (isQueen) {
-    ctx.shadowColor = isPrincessFree ? '#fbbf24' : '#f472b6';
-    ctx.shadowBlur = 20 + Math.sin(timeSec * 5) * 4;
-  } else if (isUnblockGlow || isPrincessFree) {
-    ctx.shadowColor = '#ec4899';
-    ctx.shadowBlur = 20 + Math.sin(timeSec * 6) * 4;
-  } else {
-    ctx.shadowColor = '#f472b6';
-    ctx.shadowBlur = 14 + Math.sin(timeSec * 4) * 3;
-  }
+  const auraColor =
+    isBlockerPulse || isRecoil
+      ? '#f59e0b'
+      : isHint
+      ? '#3b82f6'
+      : isQueen
+      ? isPrincessFree
+        ? '#fbbf24'
+        : '#f472b6'
+      : isUnblockGlow || isPrincessFree
+      ? '#ec4899'
+      : '#f472b6';
+  const auraPulse = 0.5 + 0.5 * Math.sin(timeSec * (isQueen ? 5 : 4));
 
   // Queen is noticeably larger & fuller than the regular Princess
   const baseWidth = cellSize * (isQueen ? 0.68 : 0.50) * squashScale;
 
-  // Tapered crisp outline along spine (tail -> head)
   ctx.lineCap = 'round';
   ctx.lineJoin = 'round';
-  for (let i = 0; i < spinePts.length - 1; i++) {
-    const frac = (i + 0.5) / Math.max(1, spinePts.length - 1);
-    const taper = frac < 0.28 ? 0.36 + (frac / 0.28) * 0.64 : 1;
-    ctx.strokeStyle = isRecoil ? '#be123c' : isQueen ? '#b45309' : '#9d174d';
-    ctx.lineWidth = baseWidth * taper + (isQueen ? 5.6 : 4.4);
-    ctx.beginPath();
-    ctx.moveTo(spinePts[i][0], spinePts[i][1]);
-    ctx.lineTo(spinePts[i + 1][0], spinePts[i + 1][1]);
-    ctx.stroke();
-  }
 
-  // Secondary royal rose rim inside gold border for Queen
-  if (isQueen) {
-    ctx.shadowBlur = 0;
-    for (let i = 0; i < spinePts.length - 1; i++) {
-      const frac = (i + 0.5) / Math.max(1, spinePts.length - 1);
-      const taper = frac < 0.28 ? 0.36 + (frac / 0.28) * 0.64 : 1;
-      ctx.strokeStyle = '#be185d';
-      ctx.lineWidth = baseWidth * taper + 2.4;
+  // Wide translucent outer aura path (single draw call replacing 30x shadowBlur passes)
+  const strokeFullSpine = (color: string, width: number, alpha: number) => {
+    ctx.globalAlpha = opacity * alpha;
+    ctx.strokeStyle = color;
+    ctx.lineWidth = width;
+    ctx.beginPath();
+    ctx.moveTo(spinePts[0][0], spinePts[0][1]);
+    for (let i = 1; i < spinePts.length; i++) {
+      ctx.lineTo(spinePts[i][0], spinePts[i][1]);
+    }
+    ctx.stroke();
+  };
+  strokeFullSpine(auraColor, baseWidth + (isQueen ? 16 : 13) + auraPulse * 3, 0.22);
+  strokeFullSpine(auraColor, baseWidth + (isQueen ? 10 : 8) + auraPulse * 2, 0.36);
+  ctx.globalAlpha = opacity;
+
+  // Tapered tip segments (frac < 0.28) + batched uniform trunk (frac >= 0.28)
+  const drawTaperedLayer = (color: string, extraWidth: number) => {
+    ctx.strokeStyle = color;
+    const segCount = spinePts.length - 1;
+    let trunkStart = segCount;
+    for (let i = 0; i < segCount; i++) {
+      const frac = (i + 0.5) / Math.max(1, segCount);
+      if (frac >= 0.28) {
+        trunkStart = i;
+        break;
+      }
+      const taper = 0.36 + (frac / 0.28) * 0.64;
+      ctx.lineWidth = baseWidth * taper + extraWidth;
       ctx.beginPath();
       ctx.moveTo(spinePts[i][0], spinePts[i][1]);
       ctx.lineTo(spinePts[i + 1][0], spinePts[i + 1][1]);
       ctx.stroke();
     }
-  }
+    if (trunkStart < segCount) {
+      ctx.lineWidth = baseWidth + extraWidth;
+      ctx.beginPath();
+      ctx.moveTo(spinePts[trunkStart][0], spinePts[trunkStart][1]);
+      for (let i = trunkStart + 1; i <= segCount; i++) {
+        ctx.lineTo(spinePts[i][0], spinePts[i][1]);
+      }
+      ctx.stroke();
+    }
+  };
 
-  // Pearl-white / soft rose-ivory glossy fill along spine (tail -> head)
-  ctx.shadowBlur = 0;
-  for (let i = 0; i < spinePts.length - 1; i++) {
-    const frac = (i + 0.5) / Math.max(1, spinePts.length - 1);
-    const taper = frac < 0.28 ? 0.36 + (frac / 0.28) * 0.64 : 1;
-    ctx.strokeStyle = isRecoil ? '#ffe4e6' : isQueen ? '#fff7ed' : '#ffffff';
-    ctx.lineWidth = baseWidth * taper;
-    ctx.beginPath();
-    ctx.moveTo(spinePts[i][0], spinePts[i][1]);
-    ctx.lineTo(spinePts[i + 1][0], spinePts[i + 1][1]);
-    ctx.stroke();
+  drawTaperedLayer(isRecoil ? '#be123c' : isQueen ? '#b45309' : '#9d174d', isQueen ? 5.6 : 4.4);
+  if (isQueen) {
+    drawTaperedLayer('#be185d', 2.4);
   }
+  drawTaperedLayer(isRecoil ? '#ffe4e6' : isQueen ? '#fff7ed' : '#ffffff', 0);
 
   // Dorsal pattern: Queen gets ornate rose & gold jewel filigree; Princess gets pastel-pink shimmer
   ctx.strokeStyle = isQueen ? 'rgba(244, 114, 182, 0.85)' : 'rgba(251, 207, 232, 0.72)';
@@ -569,9 +665,15 @@ function drawPrincessSnake(ctx: CanvasRenderingContext2D, opts: DrawSnakeOptions
   ctx.lineTo(headRx + tongueLen + 4, 3);
   ctx.stroke();
 
-  // Head silhouette with pearl/gold glow
-  ctx.shadowColor = isQueen ? '#fbbf24' : '#f472b6';
-  ctx.shadowBlur = isQueen ? 12 : 10;
+  // Head silhouette with pearl/gold zero-blur aura
+  ctx.save();
+  ctx.globalAlpha = opacity * 0.35;
+  ctx.fillStyle = isQueen ? '#fbbf24' : '#f472b6';
+  ctx.beginPath();
+  ctx.ellipse(2, 0, headRx + 5, headRy + 5, 0, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.restore();
+
   ctx.fillStyle = isRecoil ? '#ffe4e6' : isQueen ? '#fff7ed' : '#ffffff';
   ctx.strokeStyle = isRecoil ? '#be123c' : isQueen ? '#b45309' : '#9d174d';
   ctx.lineWidth = isQueen ? 2.8 : 2.4;
@@ -579,7 +681,6 @@ function drawPrincessSnake(ctx: CanvasRenderingContext2D, opts: DrawSnakeOptions
   ctx.ellipse(2, 0, headRx, headRy, 0, 0, Math.PI * 2);
   ctx.fill();
   ctx.stroke();
-  ctx.shadowBlur = 0;
 
   // Forehead ruby jewel for Queen
   if (isQueen) {
@@ -672,8 +773,15 @@ function drawPrincessSnake(ctx: CanvasRenderingContext2D, opts: DrawSnakeOptions
 
   ctx.save();
   ctx.translate(crownX, crownY);
-  ctx.shadowColor = '#fbbf24';
-  ctx.shadowBlur = isQueen ? 12 : 8;
+
+  // Soft zero-blur gold crown halo
+  ctx.save();
+  ctx.globalAlpha = opacity * 0.34;
+  ctx.fillStyle = '#fbbf24';
+  ctx.beginPath();
+  ctx.ellipse(0, -crownH * 0.45, crownW * 0.72, crownH * 0.72, 0, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.restore();
 
   ctx.fillStyle = isQueen ? '#fde047' : '#facc15';
   ctx.strokeStyle = '#92400e';
@@ -706,7 +814,6 @@ function drawPrincessSnake(ctx: CanvasRenderingContext2D, opts: DrawSnakeOptions
   ctx.stroke();
 
   // Crown jewels + tip pearls
-  ctx.shadowBlur = 0;
   ctx.fillStyle = isQueen ? '#e11d48' : '#ec4899';
   ctx.beginPath();
   ctx.arc(0, -crownH * 0.28, isQueen ? 2.9 : 2.3, 0, Math.PI * 2);
@@ -799,18 +906,24 @@ export function drawSpriteSnake(ctx: CanvasRenderingContext2D, opts: DrawSnakeOp
   ctx.globalAlpha = opacity;
 
   // Compute cumulative arc length
-  const cumLen: number[] = [0];
-  for (let i = 1; i < spinePts.length; i++) {
-    const seg = Math.hypot(spinePts[i][0] - spinePts[i - 1][0], spinePts[i][1] - spinePts[i - 1][1]);
-    cumLen.push(cumLen[i - 1] + seg);
+  const nPts = spinePts.length;
+  const cumLen = new Float32Array(nPts);
+  let runningArc = 0;
+  for (let i = 1; i < nPts; i++) {
+    const dx = spinePts[i][0] - spinePts[i - 1][0];
+    const dy = spinePts[i][1] - spinePts[i - 1][1];
+    runningArc += Math.sqrt(dx * dx + dy * dy);
+    cumLen[i] = runningArc;
   }
-  const totalArc = cumLen[cumLen.length - 1];
+  const totalArc = runningArc;
   if (totalArc < 2) {
     ctx.restore();
     return;
   }
 
-  // Aura / Glow Filters (Bomb target, Blocker pulse, Hint, Unblock, Carrier Aura)
+  // Zero-blur outer aura strokes (replaces per-slice shadowBlur for locked 60fps on Android WebView)
+  let auraStrokeColor: string | null = null;
+  let auraStrength = 0.35;
   if (bombHighlight && bombHighlight !== 'in_range_dimmed') {
     const glowColors: Record<BombType, string> = {
       blast: '#fbbf24',
@@ -820,28 +933,47 @@ export function drawSpriteSnake(ctx: CanvasRenderingContext2D, opts: DrawSnakeOp
       lightning: '#38bdf8',
       solar: '#fde047'
     };
-    ctx.shadowColor = glowColors[bombHighlight];
-    ctx.shadowBlur = 14 + Math.sin(timeSec * 12) * 5;
+    auraStrokeColor = glowColors[bombHighlight];
+    auraStrength = 0.45 + Math.sin(timeSec * 12) * 0.12;
   } else if (isBlockerPulse) {
-    ctx.shadowColor = '#f59e0b';
-    ctx.shadowBlur = 16 + Math.sin(timeSec * 20) * 6;
+    auraStrokeColor = '#f59e0b';
+    auraStrength = 0.48 + Math.sin(timeSec * 20) * 0.14;
   } else if (isUnblockGlow) {
-    ctx.shadowColor = '#10b981';
-    ctx.shadowBlur = 14;
+    auraStrokeColor = '#10b981';
+    auraStrength = 0.42;
   } else if (isHint) {
-    ctx.shadowColor = '#3b82f6';
-    ctx.shadowBlur = 14;
+    auraStrokeColor = '#3b82f6';
+    auraStrength = 0.44;
   } else if (carriedBomb) {
     const carrierColors: Record<BombType, string> = {
-      blast: 'rgba(251, 191, 36, 0.72)',
-      frost: 'rgba(34, 211, 238, 0.75)',
-      mega: 'rgba(239, 68, 68, 0.75)',
-      vortex: 'rgba(168, 85, 247, 0.78)',
-      lightning: 'rgba(56, 189, 248, 0.8)',
-      solar: 'rgba(253, 224, 71, 0.85)'
+      blast: '#fbbf24',
+      frost: '#22d3ee',
+      mega: '#ef4444',
+      vortex: '#a855f7',
+      lightning: '#38bdf8',
+      solar: '#fde047'
     };
-    ctx.shadowColor = carrierColors[carriedBomb];
-    ctx.shadowBlur = 8 + Math.sin(timeSec * 4.5 + snakeId) * 3;
+    auraStrokeColor = carrierColors[carriedBomb];
+    auraStrength = 0.3 + Math.sin(timeSec * 4.5 + snakeId) * 0.08;
+  }
+
+  if (auraStrokeColor) {
+    ctx.save();
+    ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
+    ctx.strokeStyle = auraStrokeColor;
+    ctx.beginPath();
+    ctx.moveTo(spinePts[0][0], spinePts[0][1]);
+    for (let i = 1; i < nPts; i++) {
+      ctx.lineTo(spinePts[i][0], spinePts[i][1]);
+    }
+    ctx.globalAlpha = opacity * auraStrength * 0.48;
+    ctx.lineWidth = cellSize * 1.04 * squashScale;
+    ctx.stroke();
+    ctx.globalAlpha = opacity * auraStrength * 0.82;
+    ctx.lineWidth = cellSize * 0.80 * squashScale;
+    ctx.stroke();
+    ctx.restore();
   }
 
   const headPt = spinePts[spinePts.length - 1];

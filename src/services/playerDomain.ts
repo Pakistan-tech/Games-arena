@@ -279,7 +279,7 @@ export function verifyRunLocally(input: StageRunSubmissionInput, uid: string): V
     input.submissionId ||
     `sub_${Date.now()}_${Math.random().toString(36).slice(2, 9)}`;
 
-  if (!Number.isInteger(input.totalArrows) || input.totalArrows < 1 || input.totalArrows > 400) {
+  if (!Number.isInteger(input.totalArrows) || input.totalArrows < 1 || input.totalArrows > 160) {
     return {
       verified: false,
       submissionId,
@@ -297,13 +297,13 @@ export function verifyRunLocally(input: StageRunSubmissionInput, uid: string): V
       rejectedReason: 'Cleared snakes exceed total snakes.'
     };
   }
-  if (!Number.isInteger(input.maxCombo) || input.maxCombo < 0 || input.maxCombo > input.totalArrows) {
+  if (!Number.isInteger(input.maxCombo) || input.maxCombo < 0 || input.maxCombo > input.arrowsCleared) {
     return {
       verified: false,
       submissionId,
       awardedDelta: 0,
       verificationDigest: 'INVALID_COMBO',
-      rejectedReason: 'Combo exceeds total clearable snakes.'
+      rejectedReason: 'Combo exceeds cleared snakes.'
     };
   }
   if (typeof input.timeSec !== 'number' || !Number.isFinite(input.timeSec) || input.timeSec < 0.1 || input.timeSec > 3600) {
@@ -315,16 +315,6 @@ export function verifyRunLocally(input: StageRunSubmissionInput, uid: string): V
       rejectedReason: 'Invalid completion time.'
     };
   }
-  const maxLegalScore = input.totalArrows * 1600 + 8000;
-  if (!Number.isInteger(input.score) || input.score < 0 || input.score > maxLegalScore) {
-    return {
-      verified: false,
-      submissionId,
-      awardedDelta: 0,
-      verificationDigest: 'SCORE_CEILING_EXCEEDED',
-      rejectedReason: `Submitted score (${input.score}) exceeds puzzle maximum (${maxLegalScore}).`
-    };
-  }
   if (!input.won && input.score > 0 && input.arrowsCleared === 0) {
     return {
       verified: false,
@@ -332,6 +322,19 @@ export function verifyRunLocally(input: StageRunSubmissionInput, uid: string): V
       awardedDelta: 0,
       verificationDigest: 'ZERO_CLEARS_NONZERO_SCORE',
       rejectedReason: 'Score must be 0 when no snakes are cleared.'
+    };
+  }
+  const maxLegalScore =
+    input.arrowsCleared * 100 * (input.maxCombo + 1) +
+    Math.max(0, input.bombsUsedDelta) * 1350 +
+    (input.won ? input.totalArrows * 30 + input.maxCombo * 100 + 3000 : 0);
+  if (!Number.isInteger(input.score) || input.score < 0 || input.score > maxLegalScore) {
+    return {
+      verified: false,
+      submissionId,
+      awardedDelta: 0,
+      verificationDigest: 'SCORE_CEILING_EXCEEDED',
+      rejectedReason: `Submitted score (${input.score}) exceeds puzzle maximum (${maxLegalScore}).`
     };
   }
 

@@ -9,8 +9,11 @@ import {
 import { D } from '../services/puzzleEngine';
 import { BOMB_CONFIGS } from '../services/bombEngine';
 import {
+  CachedSpineGeometry,
   SPECIES_META,
   applyCrawlUndulation,
+  applyCrawlUndulationCached,
+  buildCachedSpineGeometry,
   buildSmoothSpine,
   drawSpriteSnake,
   getSnakeSpecies,
@@ -268,7 +271,7 @@ function drawJaggedBolt(
   ctx.restore();
 }
 
-export const GameBoard: React.FC<GameBoardProps> = ({
+const GameBoardInner: React.FC<GameBoardProps> = ({
   w,
   h,
   arrows,
@@ -311,8 +314,52 @@ export const GameBoard: React.FC<GameBoardProps> = ({
   const solarBeamsRef = useRef<SolarBeamFx[]>([]);
   const impactFlashesRef = useRef<ImpactFlashFx[]>([]);
   const blastCalloutsRef = useRef<BlastCalloutFx[]>([]);
+  const tapRipplesRef = useRef<TapRipple[]>([]);
+  const flyingCoinsRef = useRef<FlyingCoin[]>([]);
+  const hoveredSnakeIdRef = useRef<number | null>(null);
   const animFrameRef = useRef<number | null>(null);
+  const loopActiveRef = useRef<boolean>(false);
+  const needsDrawRef = useRef<boolean>(true);
+  const startLoopFnRef = useRef<(() => void) | null>(null);
   const processedDetonationIdsRef = useRef<Set<string>>(new Set());
+
+  const gridCacheRef = useRef<{ key: string; canvas: HTMLCanvasElement } | null>(null);
+  const spineCacheRef = useRef<WeakMap<Arrow, CachedSpineGeometry>>(new WeakMap());
+
+  // Mirror rapidly changing props in refs so the 60fps RAF loop never tears down on tap/hover
+  const arrowsRef = useRef(arrows);
+  const activeArrowIdsRef = useRef(activeArrowIds);
+  const hintArrowIdRef = useRef(hintArrowId);
+  const recoilArrowIdRef = useRef(recoilArrowId);
+  const hitBlockerIdRef = useRef(hitBlockerId);
+  const recoilDirectionRef = useRef(recoilDirection);
+  const revealFreeArrowsRef = useRef(revealFreeArrows);
+  const freeArrowIdsRef = useRef(freeArrowIds);
+  const unblockedSnakeIdsRef = useRef(unblockedSnakeIds);
+  const strategicAssistIdsRef = useRef(strategicAssistIds);
+  const idleHintSnakeIdRef = useRef(idleHintSnakeId);
+  const idleHintPhaseRef = useRef(idleHintPhase);
+  const isHitStopRef = useRef(isHitStop);
+  const onArrowExitDoneRef = useRef(onArrowExitDone);
+  const onBombSnakeEscapeDoneRef = useRef(onBombSnakeEscapeDone);
+  const onCoinLandedRef = useRef(onCoinLanded);
+
+  arrowsRef.current = arrows;
+  activeArrowIdsRef.current = activeArrowIds;
+  hintArrowIdRef.current = hintArrowId;
+  recoilArrowIdRef.current = recoilArrowId;
+  hitBlockerIdRef.current = hitBlockerId;
+  recoilDirectionRef.current = recoilDirection;
+  revealFreeArrowsRef.current = revealFreeArrows;
+  freeArrowIdsRef.current = freeArrowIds;
+  unblockedSnakeIdsRef.current = unblockedSnakeIds;
+  strategicAssistIdsRef.current = strategicAssistIds;
+  idleHintSnakeIdRef.current = idleHintSnakeId;
+  idleHintPhaseRef.current = idleHintPhase;
+  isHitStopRef.current = isHitStop;
+  onArrowExitDoneRef.current = onArrowExitDone;
+  onBombSnakeEscapeDoneRef.current = onBombSnakeEscapeDone;
+  onCoinLandedRef.current = onCoinLanded;
 
   // Pause-frozen monotonic canvas animation clock so pausing never teleports or drops snake animations
   const isPausedRef = useRef<boolean>(isPaused);
@@ -338,11 +385,10 @@ export const GameBoard: React.FC<GameBoardProps> = ({
     }
     c.lastWallMs = wall;
     isPausedRef.current = isPaused;
+    needsDrawRef.current = true;
+    startLoopFnRef.current?.();
   }, [isPaused]);
 
-  const [tapRipples, setTapRipples] = useState<TapRipple[]>([]);
-  const [flyingCoins, setFlyingCoins] = useState<FlyingCoin[]>([]);
-  const [hoveredSnakeId, setHoveredSnakeId] = useState<number | null>(null);
   const [spritesReadyTick, setSpritesReadyTick] = useState<number>(0);
 
   const squashMapRef = useRef<Map<number, number>>(new Map());
@@ -378,9 +424,32 @@ export const GameBoard: React.FC<GameBoardProps> = ({
     });
   }, []);
 
+  // Wake canvas for one frame whenever static/paused visual props change
+  useEffect(() => {
+    needsDrawRef.current = true;
+    startLoopFnRef.current?.();
+  }, [
+    arrows,
+    activeArrowIds,
+    hintArrowId,
+    recoilArrowId,
+    hitBlockerId,
+    recoilDirection,
+    revealFreeArrows,
+    freeArrowIds,
+    unblockedSnakeIds,
+    strategicAssistIds,
+    idleHintSnakeId,
+    idleHintPhase,
+    isPrincessFree,
+    spritesReadyTick
+  ]);
+
   // Track recoil trigger timestamp on pause-aware animation clock
   useEffect(() => {
     recoilStartRef.current = { id: recoilArrowId, start: getAnimNow() };
+    needsDrawRef.current = true;
+    startLoopFnRef.current?.();
   }, [recoilArrowId, getAnimNow]);
 
   // Reset per-puzzle visual state when a new stage / puzzle loads
@@ -394,10 +463,12 @@ export const GameBoard: React.FC<GameBoardProps> = ({
     solarBeamsRef.current = [];
     impactFlashesRef.current = [];
     blastCalloutsRef.current = [];
+    tapRipplesRef.current = [];
+    flyingCoinsRef.current = [];
     processedDetonationIdsRef.current.clear();
-    prevActiveIdsRef.current = new Set(activeArrowIds);
-    setFlyingCoins([]);
-    setTapRipples([]);
+    prevActiveIdsRef.current = new Set(activeArrowIdsRef.current);
+    needsDrawRef.current = true;
+    startLoopFnRef.current?.();
   }, [arrows]);
 
   // If Continue restores active arrows, clear exit markers
@@ -407,6 +478,8 @@ export const GameBoard: React.FC<GameBoardProps> = ({
       bombEscapingRef.current.delete(id);
       slidingArrowsRef.current.delete(id);
     });
+    needsDrawRef.current = true;
+    startLoopFnRef.current?.();
   }, [activeArrowIds]);
 
   const spawnSparkBurst = useCallback(
@@ -428,6 +501,7 @@ export const GameBoard: React.FC<GameBoardProps> = ({
           color: i % 3 === 0 ? '#ffffff' : i % 2 === 0 ? color : secondary || '#facc15'
         });
       }
+      startLoopFnRef.current?.();
     },
     []
   );
@@ -453,45 +527,16 @@ export const GameBoard: React.FC<GameBoardProps> = ({
   );
 
   const triggerFlyingCoin = useCallback((exitX: number, exitY: number) => {
-    const newCoin: FlyingCoin = {
+    flyingCoinsRef.current.push({
       id: coinIdSeqRef.current++,
       startX: exitX,
       startY: exitY,
       startTime: performance.now(),
       duration: 550,
       streak: 1
-    };
-    setFlyingCoins((prev) => [...prev, newCoin]);
+    });
+    startLoopFnRef.current?.();
   }, []);
-
-  // Update flying coins lifecycle
-  useEffect(() => {
-    if (flyingCoins.length === 0) return;
-    const timer = setInterval(() => {
-      const now = performance.now();
-      const remaining: FlyingCoin[] = [];
-      flyingCoins.forEach((coin) => {
-        if (now - coin.startTime >= coin.duration) {
-          if (onCoinLanded) onCoinLanded(coin.streak);
-        } else {
-          remaining.push(coin);
-        }
-      });
-      if (remaining.length !== flyingCoins.length) {
-        setFlyingCoins(remaining);
-      }
-    }, 35);
-    return () => clearInterval(timer);
-  }, [flyingCoins, onCoinLanded]);
-
-  useEffect(() => {
-    if (tapRipples.length === 0) return;
-    const timer = setTimeout(() => {
-      const now = performance.now();
-      setTapRipples((prev) => prev.filter((r) => now - r.startTime < 350));
-    }, 200);
-    return () => clearTimeout(timer);
-  }, [tapRipples]);
 
   // Launch normal S-wave exit animation for manually cleared snakes
   const startSlideAnimation = useCallback(
@@ -893,7 +938,7 @@ export const GameBoard: React.FC<GameBoardProps> = ({
     }
   }, [detonationsQueue, spawnSparkBurst, w, h, getAnimNow]);
 
-  // Unified high-DPI 60fps Canvas Render Loop
+  // Unified high-DPI 60fps Canvas Render Loop (decoupled from transient React props via refs)
   useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
@@ -902,8 +947,33 @@ export const GameBoard: React.FC<GameBoardProps> = ({
 
     let running = true;
 
+    const hasPendingPausedWork = () => {
+      return (
+        slidingArrowsRef.current.size > 0 ||
+        bombEscapingRef.current.size > 0 ||
+        particlesRef.current.length > 0 ||
+        shockwavesRef.current.length > 0 ||
+        lightningBoltsRef.current.length > 0 ||
+        solarBeamsRef.current.length > 0 ||
+        impactFlashesRef.current.length > 0 ||
+        blastCalloutsRef.current.length > 0 ||
+        flyingCoinsRef.current.length > 0 ||
+        tapRipplesRef.current.length > 0
+      );
+    };
+
     const renderFrame = () => {
-      if (!running) return;
+      if (!running) {
+        loopActiveRef.current = false;
+        return;
+      }
+
+      if (isPausedRef.current && !needsDrawRef.current && !hasPendingPausedWork()) {
+        loopActiveRef.current = false;
+        animFrameRef.current = null;
+        return;
+      }
+      needsDrawRef.current = false;
 
       const dpr = Math.min(window.devicePixelRatio || 1, 2);
       const logicalW = w * CELL_SIZE;
@@ -918,48 +988,87 @@ export const GameBoard: React.FC<GameBoardProps> = ({
 
       const now = getAnimNow();
       const timeSec = now / 1000;
+      const wallNow = performance.now();
 
       ctx.save();
       ctx.scale(dpr, dpr);
       ctx.clearRect(0, 0, logicalW, logicalH);
 
-      // 1. Subtle Grid Dots
+      // 1. Cached Static Grid Dots (single drawImage instead of up to 1,656 arc().fill() calls/frame)
       const isDarkMode = document.documentElement.classList.contains('dark');
-      ctx.fillStyle = isDarkMode ? 'rgba(51, 65, 85, 0.5)' : 'rgba(148, 163, 184, 0.42)';
-      for (let gx = 0; gx < w; gx++) {
-        for (let gy = 0; gy < h; gy++) {
-          ctx.beginPath();
-          ctx.arc((gx + 0.5) * CELL_SIZE, (gy + 0.5) * CELL_SIZE, 1.3, 0, Math.PI * 2);
-          ctx.fill();
+      const gridKey = `${w}:${h}:${dpr}:${isDarkMode ? 1 : 0}`;
+      let gridCache = gridCacheRef.current;
+      if (!gridCache || gridCache.key !== gridKey) {
+        const off = document.createElement('canvas');
+        off.width = targetW;
+        off.height = targetH;
+        const octx = off.getContext('2d');
+        if (octx) {
+          octx.scale(dpr, dpr);
+          octx.fillStyle = isDarkMode ? 'rgba(51, 65, 85, 0.5)' : 'rgba(148, 163, 184, 0.42)';
+          octx.beginPath();
+          for (let gx = 0; gx < w; gx++) {
+            const cxDot = (gx + 0.5) * CELL_SIZE;
+            for (let gy = 0; gy < h; gy++) {
+              const cyDot = (gy + 0.5) * CELL_SIZE;
+              octx.moveTo(cxDot + 1.3, cyDot);
+              octx.arc(cxDot, cyDot, 1.3, 0, Math.PI * 2);
+            }
+          }
+          octx.fill();
         }
+        gridCache = { key: gridKey, canvas: off };
+        gridCacheRef.current = gridCache;
       }
+      ctx.drawImage(gridCache.canvas, 0, 0, logicalW, logicalH);
 
-      // 2. Draw Stationary / Active Snakes
-      arrows.forEach((a) => {
-        if (completedExitIdsRef.current.has(a.id)) return;
-        if (!activeArrowIds.has(a.id)) return;
-        if (slidingArrowsRef.current.has(a.id) || bombEscapingRef.current.has(a.id)) return;
+      const curArrows = arrowsRef.current;
+      const curActiveIds = activeArrowIdsRef.current;
+      const curRecoilId = recoilArrowIdRef.current;
+      const curBlockerId = hitBlockerIdRef.current;
+      const curHintId = hintArrowIdRef.current;
+      const curRecoilDir = recoilDirectionRef.current;
+      const curRevealFree = revealFreeArrowsRef.current;
+      const curFreeIds = freeArrowIdsRef.current;
+      const curUnblockedIds = unblockedSnakeIdsRef.current;
+      const curStrategicIds = strategicAssistIdsRef.current;
+      const curIdleHintId = idleHintSnakeIdRef.current;
+      const curIdleHintPhase = idleHintPhaseRef.current;
+      const curHoveredId = hoveredSnakeIdRef.current;
+      const spineCache = spineCacheRef.current;
+
+      // 2. Draw Stationary / Active Snakes using cached smooth spines & precomputed normals
+      for (let ai = 0; ai < curArrows.length; ai++) {
+        const a = curArrows[ai];
+        if (completedExitIdsRef.current.has(a.id)) continue;
+        if (!curActiveIds.has(a.id)) continue;
+        if (slidingArrowsRef.current.has(a.id) || bombEscapingRef.current.has(a.id)) continue;
 
         const [dx, dy] = D[a.d];
-        const rawPts = getSnakeRawPointsPx(a, CELL_SIZE);
+        let cachedSpine = spineCache.get(a);
+        if (!cachedSpine) {
+          const rawPts = getSnakeRawPointsPx(a, CELL_SIZE);
+          cachedSpine = buildCachedSpineGeometry(rawPts, CELL_SIZE * 0.34, 6);
+          spineCache.set(a, cachedSpine);
+        }
 
-        const isRecoil = recoilArrowId === a.id;
-        const isBlocker = hitBlockerId === a.id;
-        const isHint = hintArrowId === a.id;
-        const isStrategicAssist = strategicAssistIds.has(a.id);
-        const isUnblockGlow = unblockedSnakeIds.has(a.id) || isStrategicAssist;
-        const isFreeAdmin = revealFreeArrows && freeArrowIds.has(a.id);
-        const isIdleBlink = idleHintSnakeId === a.id && idleHintPhase === 'blink';
-        const isIdleWiggle = idleHintSnakeId === a.id && idleHintPhase === 'wiggle';
+        const isRecoil = curRecoilId === a.id;
+        const isBlocker = curBlockerId === a.id;
+        const isHint = curHintId === a.id;
+        const isStrategicAssist = curStrategicIds.has(a.id);
+        const isUnblockGlow = curUnblockedIds.has(a.id) || isStrategicAssist;
+        const isFreeAdmin = curRevealFree && curFreeIds.has(a.id);
+        const isIdleBlink = curIdleHintId === a.id && curIdleHintPhase === 'blink';
+        const isIdleWiggle = curIdleHintId === a.id && curIdleHintPhase === 'wiggle';
 
         // Recoil elastic offset
         let offsetX = 0;
         let offsetY = 0;
-        if (isRecoil && recoilDirection !== null && recoilStartRef.current.id === a.id) {
+        if (isRecoil && curRecoilDir !== null && recoilStartRef.current.id === a.id) {
           const t = Math.min(1, (now - recoilStartRef.current.start) / 300);
           const damp = Math.sin(t * Math.PI * 3) * (1 - t) * 16;
-          offsetX = D[recoilDirection][0] * damp;
-          offsetY = D[recoilDirection][1] * damp;
+          offsetX = D[curRecoilDir][0] * damp;
+          offsetY = D[curRecoilDir][1] * damp;
         }
 
         // Squash-and-stretch factor
@@ -975,20 +1084,19 @@ export const GameBoard: React.FC<GameBoardProps> = ({
             squashMapRef.current.delete(a.id);
           }
         }
-        if (hoveredSnakeId === a.id) {
+        if (curHoveredId === a.id) {
           squashScale *= 1.04;
         }
 
-        const shiftedPts: Array<[number, number]> =
-          offsetX !== 0 || offsetY !== 0 ? rawPts.map(([px, py]) => [px + offsetX, py + offsetY]) : rawPts;
-        const smoothSpine = buildSmoothSpine(shiftedPts, CELL_SIZE * 0.34, 6);
-        const livingSpine = applyCrawlUndulation(
-          smoothSpine,
+        const livingSpine = applyCrawlUndulationCached(
+          cachedSpine,
           timeSec,
           a.id,
           isIdleWiggle ? 2.8 : 1.45,
           isIdleWiggle ? 6.5 : 3.0,
-          46
+          46,
+          offsetX,
+          offsetY
         );
 
         drawSpriteSnake(ctx, {
@@ -1011,7 +1119,7 @@ export const GameBoard: React.FC<GameBoardProps> = ({
           carriedBomb: a.carriedBomb && !a.carriedBombCollected ? a.carriedBomb : null,
           squashScale
         });
-      });
+      }
 
       // 4. Draw Manually Cleared Snakes Escaping Off-Screen (S-wave slither with local corner normals)
       slidingArrowsRef.current.forEach((slide, id) => {
@@ -1096,7 +1204,7 @@ export const GameBoard: React.FC<GameBoardProps> = ({
             Boolean(arrow.isPrincess)
           );
           triggerFlyingCoin(headPt[0], headPt[1]);
-          if (onArrowExitDone) onArrowExitDone(id);
+          onArrowExitDoneRef.current?.(id);
         }
       });
 
@@ -1187,7 +1295,7 @@ export const GameBoard: React.FC<GameBoardProps> = ({
           if (ep >= 1) {
             completedExitIdsRef.current.add(id);
             bombEscapingRef.current.delete(id);
-            if (onBombSnakeEscapeDone) onBombSnakeEscapeDone(id);
+            onBombSnakeEscapeDoneRef.current?.(id);
           }
         }
       });
@@ -1271,7 +1379,7 @@ export const GameBoard: React.FC<GameBoardProps> = ({
       }
 
       // 8. Particles & Glow Sparks (zero shadowBlur for consistent 60fps on mobile)
-      if (!isHitStop && !isPausedRef.current) {
+      if (!isHitStopRef.current && !isPausedRef.current) {
         const particles = particlesRef.current;
         for (let i = particles.length - 1; i >= 0; i--) {
           const p = particles[i];
@@ -1358,40 +1466,83 @@ export const GameBoard: React.FC<GameBoardProps> = ({
         ctx.restore();
       }
 
+      // 11. Canvas-native Tap Ripples & Flying Coins (smooth 60fps without React re-renders or SVG DOM overlay)
+      const ripples = tapRipplesRef.current;
+      for (let i = ripples.length - 1; i >= 0; i--) {
+        const rip = ripples[i];
+        const p = (wallNow - rip.startTime) / 350;
+        if (p >= 1) {
+          ripples.splice(i, 1);
+          continue;
+        }
+        ctx.save();
+        ctx.globalAlpha = Math.max(0, 1 - p);
+        ctx.strokeStyle = '#ffffff';
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.arc(rip.x, rip.y, 12 + p * 18, 0, Math.PI * 2);
+        ctx.stroke();
+        ctx.restore();
+      }
+
+      const coinsQueue = flyingCoinsRef.current;
+      for (let i = coinsQueue.length - 1; i >= 0; i--) {
+        const coin = coinsQueue[i];
+        const p = (wallNow - coin.startTime) / coin.duration;
+        if (p >= 1) {
+          coinsQueue.splice(i, 1);
+          onCoinLandedRef.current?.(coin.streak);
+          continue;
+        }
+        const targetX = logicalW * 0.5;
+        const targetY = -20;
+        const curX = coin.startX + (targetX - coin.startX) * p;
+        const curY = coin.startY + (targetY - coin.startY) * p - Math.sin(p * Math.PI) * 45;
+        const sc = 1 + Math.sin(p * Math.PI) * 0.35;
+
+        ctx.save();
+        ctx.translate(curX, curY);
+        ctx.scale(sc, sc);
+        ctx.fillStyle = '#f59e0b';
+        ctx.strokeStyle = '#fef08a';
+        ctx.lineWidth = 1.5;
+        ctx.beginPath();
+        ctx.arc(0, 0, 10, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+
+        ctx.fillStyle = '#fbbf24';
+        ctx.beginPath();
+        ctx.arc(0, 0, 7.5, 0, Math.PI * 2);
+        ctx.fill();
+
+        ctx.fillStyle = '#78350f';
+        ctx.font = '900 10px system-ui, sans-serif';
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillText('¢', 0, 0.5);
+        ctx.restore();
+      }
+
       ctx.restore();
       animFrameRef.current = requestAnimationFrame(renderFrame);
     };
 
-    animFrameRef.current = requestAnimationFrame(renderFrame);
+    const startLoop = () => {
+      if (!running || loopActiveRef.current) return;
+      loopActiveRef.current = true;
+      animFrameRef.current = requestAnimationFrame(renderFrame);
+    };
+    startLoopFnRef.current = startLoop;
+    startLoop();
+
     return () => {
       running = false;
+      loopActiveRef.current = false;
+      startLoopFnRef.current = null;
       if (animFrameRef.current) cancelAnimationFrame(animFrameRef.current);
     };
-  }, [
-    w,
-    h,
-    arrows,
-    activeArrowIds,
-    hintArrowId,
-    recoilArrowId,
-    hitBlockerId,
-    recoilDirection,
-    revealFreeArrows,
-    freeArrowIds,
-    unblockedSnakeIds,
-    strategicAssistIds,
-    idleHintSnakeId,
-    idleHintPhase,
-    isHitStop,
-    hoveredSnakeId,
-    spritesReadyTick,
-    onArrowExitDone,
-    onBombSnakeEscapeDone,
-    spawnSparkBurst,
-    spawnTailDust,
-    triggerFlyingCoin,
-    getAnimNow
-  ]);
+  }, [w, h, getAnimNow, spawnSparkBurst, spawnTailDust, triggerFlyingCoin]);
 
   // Convert pointer event on board into canvas logical coordinates & find clicked snake
   const findSnakeAtClientPos = useCallback(
@@ -1455,13 +1606,20 @@ export const GameBoard: React.FC<GameBoardProps> = ({
   );
 
   const handleCanvasPointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    if (e.pointerType === 'touch') return;
     if (isPaused) {
-      if (hoveredSnakeId !== null) setHoveredSnakeId(null);
+      if (hoveredSnakeIdRef.current !== null) {
+        hoveredSnakeIdRef.current = null;
+        if (canvasRef.current) canvasRef.current.style.cursor = 'default';
+      }
       return;
     }
     const found = findSnakeAtClientPos(e.clientX, e.clientY);
     const nextId = found ? found.id : null;
-    if (nextId !== hoveredSnakeId) setHoveredSnakeId(nextId);
+    if (nextId !== hoveredSnakeIdRef.current) {
+      hoveredSnakeIdRef.current = nextId;
+      if (canvasRef.current) canvasRef.current.style.cursor = nextId !== null ? 'pointer' : 'default';
+    }
   };
 
   const handleCanvasClick = (e: React.MouseEvent<HTMLCanvasElement>) => {
@@ -1478,15 +1636,15 @@ export const GameBoard: React.FC<GameBoardProps> = ({
     squashMapRef.current.set(arrow.id, getAnimNow());
 
     const head = arrow.c[arrow.c.length - 1];
-    setTapRipples((prev) => [
-      ...prev.slice(-3),
-      {
-        id: Date.now() + Math.random(),
-        x: (head[0] + 0.5) * CELL_SIZE,
-        y: (head[1] + 0.5) * CELL_SIZE,
-        startTime: performance.now()
-      }
-    ]);
+    const ripples = tapRipplesRef.current;
+    if (ripples.length >= 4) ripples.shift();
+    ripples.push({
+      id: Date.now() + Math.random(),
+      x: (head[0] + 0.5) * CELL_SIZE,
+      y: (head[1] + 0.5) * CELL_SIZE,
+      startTime: performance.now()
+    });
+    startLoopFnRef.current?.();
 
     onArrowClick(arrow.id);
   };
@@ -1519,71 +1677,22 @@ export const GameBoard: React.FC<GameBoardProps> = ({
         }`}
         style={{ width: `${boardWidthPx}px`, height: `${boardHeightPx}px` }}
       >
-        {/* Main 60FPS Sprite Snakes & Bomb Effects Canvas */}
+        {/* Main 60FPS Sprite Snakes, Coins, Ripples & Bomb Effects Canvas */}
         <canvas
           ref={canvasRef}
           onClick={handleCanvasClick}
           onPointerMove={handleCanvasPointerMove}
-          onPointerLeave={() => setHoveredSnakeId(null)}
-          className={`w-full h-full block select-none ${
-            hoveredSnakeId !== null ? 'cursor-pointer' : 'cursor-default'
-          }`}
+          onPointerLeave={() => {
+            hoveredSnakeIdRef.current = null;
+            if (canvasRef.current) canvasRef.current.style.cursor = 'default';
+          }}
+          className="w-full h-full block select-none cursor-default"
           role="application"
           aria-label="Snakes Puzzle board"
         />
-
-        {/* Tap Ripples & Flying Coins SVG Overlay */}
-        {(tapRipples.length > 0 || flyingCoins.length > 0) && (
-          <svg
-            viewBox={`0 0 ${w * CELL_SIZE} ${h * CELL_SIZE}`}
-            className="absolute inset-0 w-full h-full pointer-events-none z-30 select-none"
-          >
-            {tapRipples.map((rip) => (
-              <circle
-                key={`rip-${rip.id}`}
-                cx={rip.x}
-                cy={rip.y}
-                r={12}
-                fill="none"
-                stroke="#ffffff"
-                strokeWidth={2}
-                className="animate-ping"
-              />
-            ))}
-
-            {flyingCoins.map((coin) => {
-              const now = performance.now();
-              const p = Math.min(1, (now - coin.startTime) / coin.duration);
-              const targetX = (w * CELL_SIZE) / 2;
-              const targetY = -20;
-              const curX = coin.startX + (targetX - coin.startX) * p;
-              const curY = coin.startY + (targetY - coin.startY) * p - Math.sin(p * Math.PI) * 45;
-              const scale = 1 + Math.sin(p * Math.PI) * 0.35;
-
-              return (
-                <g
-                  key={`coin-${coin.id}`}
-                  transform={`translate(${curX.toFixed(1)}, ${curY.toFixed(1)}) scale(${scale.toFixed(2)})`}
-                >
-                  <circle cx={0} cy={0} r={10} fill="#f59e0b" stroke="#fef08a" strokeWidth={1.5} />
-                  <circle cx={0} cy={0} r={7.5} fill="#fbbf24" />
-                  <text
-                    x={0}
-                    y={3.5}
-                    fill="#78350f"
-                    fontSize={10}
-                    fontWeight="900"
-                    textAnchor="middle"
-                    fontFamily="system-ui, sans-serif"
-                  >
-                    ¢
-                  </text>
-                </g>
-              );
-            })}
-          </svg>
-        )}
       </div>
     </div>
   );
 };
+
+export const GameBoard = React.memo(GameBoardInner);

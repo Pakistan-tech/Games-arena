@@ -1,0 +1,199 @@
+{
+  "entities": {
+    "PlayerPublic": {
+      "title": "PlayerPublic",
+      "description": "Public gaming profile and verified leaderboard record for Snakes Puzzle (contains no PII).",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "displayName": { "type": "string", "minLength": 3, "maxLength": 20, "pattern": "^[a-zA-Z0-9_ .-]+$" },
+        "displayNameLower": { "type": "string", "minLength": 3, "maxLength": 20 },
+        "avatarUrl": { "type": "string", "maxLength": 65000 },
+        "bio": { "type": "string", "maxLength": 160 },
+        "authProvider": { "type": "string", "enum": ["google", "facebook", "guest"] },
+        "level": { "type": "integer" },
+        "rankTitle": { "type": "string", "maxLength": 40 },
+        "totalScore": { "type": "integer" },
+        "weeklyScore": { "type": "integer" },
+        "monthlyScore": { "type": "integer" },
+        "weekBucket": { "type": "string", "maxLength": 12 },
+        "monthBucket": { "type": "string", "maxLength": 10 },
+        "highestStageCompleted": { "type": "integer" },
+        "totalSnakesCleared": { "type": "integer" },
+        "highestCombo": { "type": "integer" },
+        "totalBombsCollected": { "type": "integer" },
+        "totalBombsUsed": { "type": "integer" },
+        "gamesPlayed": { "type": "integer" },
+        "gamesWon": { "type": "integer" },
+        "bestCompletionTimeSec": { "type": "number" },
+        "achievementsCount": { "type": "integer" },
+        "friendCode": { "type": "string", "maxLength": 16 },
+        "lastSubmissionId": { "type": "string", "maxLength": 128 },
+        "scoreAchievedAt": { "type": "string", "format": "date-time" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "uid",
+        "displayName",
+        "displayNameLower",
+        "avatarUrl",
+        "bio",
+        "authProvider",
+        "level",
+        "rankTitle",
+        "totalScore",
+        "weeklyScore",
+        "monthlyScore",
+        "weekBucket",
+        "monthBucket",
+        "highestStageCompleted",
+        "totalSnakesCleared",
+        "highestCombo",
+        "totalBombsCollected",
+        "totalBombsUsed",
+        "gamesPlayed",
+        "gamesWon",
+        "bestCompletionTimeSec",
+        "achievementsCount",
+        "friendCode",
+        "scoreAchievedAt",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "UsernameClaim": {
+      "title": "UsernameClaim",
+      "description": "Uniqueness lock mapping lowercase display names to a single immutable user UID.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "displayName": { "type": "string", "minLength": 3, "maxLength": 20 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "displayName", "updatedAt"]
+    },
+    "PlayerPrivate": {
+      "title": "PlayerPrivate",
+      "description": "Owner-only private account metadata, saved bombs, stage progress, and unlocked achievements.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "email": { "type": "string", "maxLength": 160 },
+        "authProvider": { "type": "string", "enum": ["google", "facebook", "guest"] },
+        "currentStageId": { "type": "integer" },
+        "coins": { "type": "integer" },
+        "savedBombs": { "type": "array" },
+        "stageProgress": { "type": "object" },
+        "achievements": { "type": "array" },
+        "friendUids": { "type": "array" },
+        "recentMatches": { "type": "array" },
+        "totalPlayTimeSec": { "type": "number" },
+        "totalCleanTaps": { "type": "integer" },
+        "totalMistakes": { "type": "integer" },
+        "highestSingleScore": { "type": "integer" },
+        "claimedMilestones": { "type": "object" },
+        "adaptiveProfile": { "type": "object" },
+        "analytics": { "type": "object" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "authProvider", "currentStageId", "coins", "savedBombs", "stageProgress", "achievements", "friendUids", "recentMatches", "updatedAt"]
+    },
+    "MilestoneClaim": {
+      "title": "MilestoneClaim",
+      "description": "Write-once verified milestone reward redemption record (Stages 100, 500, 1000, 1500, 2000).",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "milestoneStage": { "type": "integer" },
+        "highestStageCompleted": { "type": "integer" },
+        "code": { "type": "string", "minLength": 10, "maxLength": 48 },
+        "serverSignature": { "type": "string", "minLength": 16, "maxLength": 128 },
+        "rewardTitle": { "type": "string", "maxLength": 120 },
+        "bonusCoins": { "type": "integer" },
+        "claimedAtMs": { "type": "integer" },
+        "expiresAtMs": { "type": "integer" },
+        "redeemed": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "uid",
+        "milestoneStage",
+        "highestStageCompleted",
+        "code",
+        "serverSignature",
+        "rewardTitle",
+        "bonusCoins",
+        "claimedAtMs",
+        "expiresAtMs",
+        "redeemed",
+        "createdAt"
+      ]
+    },
+    "StageSubmission": {
+      "title": "StageSubmission",
+      "description": "Write-once verified stage completion and score submission ledger preventing replay and score tampering.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "mode": { "type": "string", "enum": ["stage", "picture", "free", "daily"] },
+        "stageId": { "type": "integer" },
+        "stageName": { "type": "string", "maxLength": 80 },
+        "won": { "type": "boolean" },
+        "score": { "type": "integer" },
+        "awardedDelta": { "type": "integer" },
+        "stars": { "type": "integer" },
+        "timeSec": { "type": "number" },
+        "mistakes": { "type": "integer" },
+        "arrowsCleared": { "type": "integer" },
+        "totalArrows": { "type": "integer" },
+        "maxCombo": { "type": "integer" },
+        "bombsCollectedDelta": { "type": "integer" },
+        "bombsUsedDelta": { "type": "integer" },
+        "verificationDigest": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "uid",
+        "mode",
+        "stageId",
+        "stageName",
+        "won",
+        "score",
+        "awardedDelta",
+        "stars",
+        "timeSec",
+        "mistakes",
+        "arrowsCleared",
+        "totalArrows",
+        "maxCombo",
+        "bombsCollectedDelta",
+        "bombsUsedDelta",
+        "verificationDigest",
+        "createdAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/players/{playerId}": {
+      "schema": { "$ref": "#/entities/PlayerPublic" },
+      "description": "Public gaming profile and verified leaderboard stats (PII-free)."
+    },
+    "/usernames/{nameLower}": {
+      "schema": { "$ref": "#/entities/UsernameClaim" },
+      "description": "Unique lowercase player name reservation registry."
+    },
+    "/playerPrivate/{playerId}": {
+      "schema": { "$ref": "#/entities/PlayerPrivate" },
+      "description": "Private owner-only saved bombs, stage progression, achievements, analytics, and PII."
+    },
+    "/stageSubmissions/{submissionId}": {
+      "schema": { "$ref": "#/entities/StageSubmission" },
+      "description": "Immutable write-once verified game submission ledger."
+    },
+    "/milestoneClaims/{claimId}": {
+      "schema": { "$ref": "#/entities/MilestoneClaim" },
+      "description": "Immutable write-once milestone reward redemption ledger enforcing one claim per milestone per account."
+    }
+  }
+}

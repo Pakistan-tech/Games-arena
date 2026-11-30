@@ -119,7 +119,8 @@ export function generateStageCompletionFeedback(
   stageNum: number,
   timeSec: number,
   arrowsCleared: number,
-  livesRemaining: number
+  livesRemaining: number,
+  isQueenStage: boolean = false
 ): { summary: string; quote: string; encouragement: string } {
   const mins = Math.floor(timeSec / 60);
   const secs = timeSec % 60;
@@ -127,7 +128,9 @@ export function generateStageCompletionFeedback(
   const livesText = livesRemaining === 1 ? '1 life remaining' : `${livesRemaining} lives remaining`;
 
   let performanceTone = '';
-  if (livesRemaining === 3 && timeSec <= 60) {
+  if (isQueenStage) {
+    performanceTone = 'Royal triumph! You liberated the Giant Royal Queen Snake and earned the High Treasury Reward!';
+  } else if (livesRemaining === 3 && timeSec <= 60) {
     performanceTone = 'Flawless precision! You kept your composure under pressure and read the board with complete clarity.';
   } else if (livesRemaining === 3) {
     performanceTone = 'Remarkable patience! You preserved all your lives by checking dependencies before every move.';
@@ -137,7 +140,9 @@ export function generateStageCompletionFeedback(
     performanceTone = 'True perseverance! Down to your final life, you stayed calm, explored alternative angles, and finished strong.';
   }
 
-  const summary = `Great work! You cleared Stage ${stageNum} in ${timeFormatted} with ${livesText}.`;
+  const summary = isQueenStage
+    ? `Royal Victory! You freed the Queen of Stage ${stageNum} in ${timeFormatted} with ${livesText}.`
+    : `Great work! You cleared Stage ${stageNum} in ${timeFormatted} with ${livesText}.`;
   const quote = getNonRepeatingMotivationalMessage();
 
   return {

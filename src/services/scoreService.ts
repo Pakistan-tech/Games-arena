@@ -118,9 +118,9 @@ export class ScoreService {
           bestTimeSec: newBestTime
         };
 
-        // Unlock next stage if not already available
-        const nextStageId = stageId + 1;
-        if (!card.stageProgress[nextStageId]) {
+        // Unlock next stage if not already available (up to 2000)
+        const nextStageId = Math.min(2000, stageId + 1);
+        if (stageId < 2000 && !card.stageProgress[nextStageId]) {
           card.stageProgress[nextStageId] = {
             stageId: nextStageId,
             completed: false,

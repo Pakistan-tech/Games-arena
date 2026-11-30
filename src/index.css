@@ -1,6 +1,11 @@
 @import "tailwindcss";
 @custom-variant dark (&:where(.dark, .dark *));
 
+@theme {
+  --font-sans: "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
+}
+
 @layer base {
   :root {
     --canvas-bg: #f3f5f8;
@@ -27,8 +32,10 @@
   body {
     background-color: var(--canvas-bg);
     color: var(--text-primary);
+    font-family: var(--font-sans);
     user-select: none;
     -webkit-user-select: none;
+    -webkit-tap-highlight-color: transparent;
     overflow-x: hidden;
   }
 }
@@ -59,9 +66,137 @@
   100% { transform: translate(0, 0); }
 }
 
-@keyframes shockwavePulse {
-  0% { transform: scale(0.6); opacity: 0.9; }
-  100% { transform: scale(2.2); opacity: 0; }
+/* Screen shake 6-8px fading out over 150ms */
+@keyframes screenShake {
+  0% { transform: translate(0, 0); }
+  20% { transform: translate(-7px, 5px); }
+  40% { transform: translate(6px, -6px); }
+  60% { transform: translate(-4px, 3px); }
+  80% { transform: translate(2px, -2px); }
+  100% { transform: translate(0, 0); }
+}
+
+/* Heavy dramatic bomb impact shake */
+@keyframes bombScreenShake {
+  0% { transform: translate(0, 0) scale(1); }
+  12% { transform: translate(-11px, 8px) scale(1.012); }
+  26% { transform: translate(10px, -9px) scale(1.008); }
+  40% { transform: translate(-8px, -6px) scale(1.005); }
+  56% { transform: translate(7px, 6px) scale(1.002); }
+  72% { transform: translate(-4px, 3px) scale(1); }
+  86% { transform: translate(2px, -2px) scale(1); }
+  100% { transform: translate(0, 0) scale(1); }
+}
+
+/* Blocker snake double outline glow pulse (200-700ms) */
+@keyframes blockerPulse {
+  0% { filter: drop-shadow(0 0 0px #f59e0b); }
+  25% { filter: drop-shadow(0 0 14px #f59e0b) drop-shadow(0 0 24px #ef4444); }
+  50% { filter: drop-shadow(0 0 4px #f59e0b); }
+  75% { filter: drop-shadow(0 0 16px #f59e0b) drop-shadow(0 0 28px #ef4444); }
+  100% { filter: drop-shadow(0 0 0px transparent); }
+}
+
+/* Tap squash down (0.9) then stretch (1.15) then settle */
+@keyframes tapSquashStretch {
+  0% { transform: scale(1); }
+  40% { transform: scale(0.88); }
+  80% { transform: scale(1.15); }
+  100% { transform: scale(1); }
+}
+
+/* Tap ripple ring */
+@keyframes tapRipple {
+  0% { r: 4px; opacity: 0.9; stroke-width: 2.5px; }
+  100% { r: 24px; opacity: 0; stroke-width: 0.5px; }
+}
+
+/* Glass shatter animation for combo break */
+@keyframes glassShatter {
+  0% { transform: scale(1) rotate(0deg); opacity: 1; filter: drop-shadow(0 0 6px #ef4444); }
+  30% { transform: scale(1.2) rotate(-6deg); opacity: 0.9; }
+  60% { transform: scale(0.8) rotate(8deg); opacity: 0.6; }
+  100% { transform: scale(0.3) rotate(18deg); opacity: 0; }
+}
+
+/* Coin counter landing bounce */
+@keyframes coinBounce {
+  0% { transform: scale(1); }
+  40% { transform: scale(1.26); color: #f59e0b; }
+  70% { transform: scale(0.95); }
+  100% { transform: scale(1); }
+}
+
+/* Praise text pop-in */
+@keyframes praisePop {
+  0% { transform: translateY(12px) scale(0.6); opacity: 0; }
+  45% { transform: translateY(-4px) scale(1.22); opacity: 1; }
+  70% { transform: translateY(0) scale(1.05); opacity: 1; }
+  100% { transform: translateY(-8px) scale(1); opacity: 0; }
+}
+
+/* Unblock gentle 0.5s green/teal pulse glow */
+@keyframes unblockGlow {
+  0% { filter: drop-shadow(0 0 0px #10b981); }
+  50% { filter: drop-shadow(0 0 14px #10b981) brightness(1.35); }
+  100% { filter: drop-shadow(0 0 0px transparent); }
+}
+
+/* Idle gentle wiggle */
+@keyframes idleGentleWiggle {
+  0%, 100% { transform: rotate(0deg); }
+  25% { transform: rotate(-1.5deg) scale(1.02); }
+  75% { transform: rotate(1.5deg) scale(1.02); }
+}
+
+/* Rainbow mode banner glow */
+@keyframes rainbowGlow {
+  0% { border-color: #ef4444; box-shadow: 0 0 15px rgba(239, 68, 68, 0.5); }
+  20% { border-color: #f59e0b; box-shadow: 0 0 15px rgba(245, 158, 11, 0.5); }
+  40% { border-color: #10b981; box-shadow: 0 0 15px rgba(16, 185, 129, 0.5); }
+  60% { border-color: #3b82f6; box-shadow: 0 0 15px rgba(59, 130, 246, 0.5); }
+  80% { border-color: #8b5cf6; box-shadow: 0 0 15px rgba(139, 92, 246, 0.5); }
+  100% { border-color: #ef4444; box-shadow: 0 0 15px rgba(239, 68, 68, 0.5); }
+}
+
+.screen-shaking {
+  animation: screenShake 0.16s ease-out;
+}
+
+.bomb-screen-shaking {
+  animation: bombScreenShake 0.28s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.blocker-pulsing {
+  animation: blockerPulse 0.65s ease-in-out;
+}
+
+.tap-squash {
+  animation: tapSquashStretch 0.12s ease-out;
+}
+
+.glass-cracking {
+  animation: glassShatter 0.4s forwards ease-in;
+}
+
+.coin-bouncing {
+  animation: coinBounce 0.28s ease-out;
+}
+
+.praise-anim {
+  animation: praisePop 1.2s forwards cubic-bezier(0.18, 0.89, 0.32, 1.28);
+}
+
+.unblock-pulsing {
+  animation: unblockGlow 0.5s ease-out;
+}
+
+.idle-wiggle {
+  animation: idleGentleWiggle 1.4s infinite ease-in-out;
+}
+
+.rainbow-active {
+  animation: rainbowGlow 2.5s infinite linear;
 }
 
 @keyframes hintGlow {
@@ -70,9 +205,10 @@
 }
 
 .arrow-recoil {
-  animation: elasticRecoil 0.45s cubic-bezier(0.25, 1, 0.5, 1);
+  animation: elasticRecoil 0.32s cubic-bezier(0.25, 1, 0.5, 1);
 }
 
 .arrow-hint {
   animation: hintGlow 1.2s infinite ease-in-out;
 }
+

@@ -1,4 +1,5 @@
-import { Arrow, Direction, FreeConfig, PictureShape, StageConfig } from '../types/game';
+import { AdaptiveDifficultyOffset, Arrow, DifficultyBand, Direction, FreeConfig, PictureShape, StageConfig } from '../types/game';
+import { getChapterDifficultyProfile } from './strategyEngine';
 
 export const D: [number, number][] = [
   [0, -1], // 0: Up
@@ -41,6 +42,21 @@ export function rayHit(own: Int16Array, w: number, h: number, a: Arrow): number 
   return -1;
 }
 
+export function rayHitDetailed(own: Int16Array, w: number, h: number, a: Arrow): { blockerId: number; hitX: number; hitY: number } | null {
+  const e = a.c[a.c.length - 1];
+  let x = e[0] + D[a.d][0];
+  let y = e[1] + D[a.d][1];
+  while (x >= 0 && y >= 0 && x < w && y < h) {
+    const o = own[y * w + x];
+    if (o >= 0) {
+      return { blockerId: o, hitX: x, hitY: y };
+    }
+    x += D[a.d][0];
+    y += D[a.d][1];
+  }
+  return null;
+}
+
 export function solve(A: Arrow[], w: number, h: number, R?: () => number): { ok: boolean; rounds: number; left?: number } {
   const own = new Int16Array(w * h).fill(-1);
   A.forEach((a, i) => a.c.forEach(q => (own[q[1] * w + q[0]] = i)));
@@ -59,14 +75,185 @@ export function solve(A: Arrow[], w: number, h: number, R?: () => number): { ok:
   return { ok: true, rounds };
 }
 
-export function gen(w: number, h: number, seed: number, mn: number, mx: number, mask?: Uint8Array | null): Arrow[] {
+export interface PrincessAnalysis {
+  princessId: number;
+  directBlockers: number;
+  chainIds: Set<number>;
+  chainRatio: number;
+  princessUnlockRound: number;
+  totalRounds: number;
+}
+
+export interface GeneratePuzzleOptions {
+  isHard?: boolean;
+  candidateCount?: number;
+  isQueenStage?: boolean;
+  difficultyBand?: DifficultyBand;
+  chapter?: number;
+  adaptiveOffset?: AdaptiveDifficultyOffset;
+  targetChainRatio?: number;
+  turnBias?: number;
+  coilBias?: number;
+  minLineBias?: number;
+}
+
+export interface GeneratedPuzzleResult {
+  arrows: Arrow[];
+  depth: number;
+  princessId: number;
+  directBlockers: number;
+  chainRatio: number;
+  blockerChainIds: number[];
+}
+
+/**
+ * Analyze the dependency DAG for the Princess Snake:
+ * - directBlockers: distinct snakes crossing the Princess's exit ray
+ * - chainIds: full transitive set of blocker snakes that must be cleared before Princess can escape
+ * - princessUnlockRound: earliest parallel-peeling round where Princess becomes unblocked
+ */
+export function analyzePrincessPuzzle(A: Arrow[], w: number, h: number): PrincessAnalysis {
+  const N = w * h;
+  const own = new Int16Array(N).fill(-1);
+  const idToIdx = new Map<number, number>();
+  A.forEach((a, idx) => {
+    idToIdx.set(a.id, idx);
+    a.c.forEach((q) => {
+      own[q[1] * w + q[0]] = idx;
+    });
+  });
+
+  const pIdx = Math.max(0, A.findIndex((a) => a.isPrincess));
+  const princess = A[pIdx];
+  if (!princess) {
+    return {
+      princessId: 0,
+      directBlockers: 0,
+      chainIds: new Set(),
+      chainRatio: 0,
+      princessUnlockRound: 0,
+      totalRounds: 0
+    };
+  }
+
+  // Collect all blockers along each snake's full exit ray to the edge
+  const blockersOfIdx: Set<number>[] = A.map((a, idx) => {
+    const set = new Set<number>();
+    const hd = a.c[a.c.length - 1];
+    let x = hd[0] + D[a.d][0];
+    let y = hd[1] + D[a.d][1];
+    while (x >= 0 && y >= 0 && x < w && y < h) {
+      const o = own[y * w + x];
+      if (o >= 0 && o !== idx) set.add(o);
+      x += D[a.d][0];
+      y += D[a.d][1];
+    }
+    return set;
+  });
+
+  const directBlockers = blockersOfIdx[pIdx].size;
+
+  // Transitive BFS from Princess over blocker dependency graph
+  const visitedIdx = new Set<number>([pIdx]);
+  const queue: number[] = [pIdx];
+  const chainIds = new Set<number>();
+  while (queue.length > 0) {
+    const cur = queue.shift()!;
+    for (const blkIdx of blockersOfIdx[cur]) {
+      if (!visitedIdx.has(blkIdx)) {
+        visitedIdx.add(blkIdx);
+        chainIds.add(A[blkIdx].id);
+        queue.push(blkIdx);
+      }
+    }
+  }
+
+  // Simulate parallel round elimination to find earliest round Princess becomes unblocked
+  const alive = new Uint8Array(A.length).fill(1);
+  let aliveCount = A.length;
+  let rounds = 0;
+  let princessUnlockRound = 1;
+  let foundPrincessRound = false;
+
+  while (aliveCount > 0) {
+    const unblocked: number[] = [];
+    for (let i = 0; i < A.length; i++) {
+      if (!alive[i]) continue;
+      let blocked = false;
+      for (const b of blockersOfIdx[i]) {
+        if (alive[b]) {
+          blocked = true;
+          break;
+        }
+      }
+      if (!blocked) unblocked.push(i);
+    }
+    if (unblocked.length === 0) break;
+    rounds++;
+    if (!foundPrincessRound && unblocked.includes(pIdx)) {
+      princessUnlockRound = rounds;
+      foundPrincessRound = true;
+    }
+    for (const u of unblocked) {
+      alive[u] = 0;
+      aliveCount--;
+    }
+  }
+
+  return {
+    princessId: princess.id,
+    directBlockers,
+    chainIds,
+    chainRatio: A.length > 0 ? chainIds.size / A.length : 0,
+    princessUnlockRound,
+    totalRounds: rounds
+  };
+}
+
+/**
+ * Generates one solvable puzzle candidate in REVERSE of removal order:
+ * 1. Places the 3-cell straight Princess Snake first in the middle of the board.
+ * 2. Forces several snakes to cross her exit ray and coils new snakes around existing ones,
+ *    building a deep blocker dependency chain leading to the Princess.
+ * 3. Every placed snake is a tail-to-head random walk whose head ray touches NO already-placed
+ *    snake and NO part of its own body, preferring interior heads with ray length >= minLine.
+ */
+function genCandidate(
+  w: number,
+  h: number,
+  seed: number,
+  mn: number,
+  mx: number,
+  validMask: Uint8Array,
+  isHard: boolean,
+  isQueenStage: boolean = false,
+  walkTuning?: {
+    targetChainRatio?: number;
+    turnBias?: number;
+    coilBias?: number;
+    minLineBias?: number;
+  }
+): Arrow[] {
   const R = rng(seed);
   const N = w * h;
   const own = new Int16Array(N).fill(-1);
   const A: Arrow[] = [];
-  const validMask = mask || new Uint8Array(N).fill(1);
 
-  let mx0 = 0, my0 = 0, mc = 0;
+  const nb = (k: number, d: number): number => {
+    const x = (k % w) + D[d][0];
+    const y = ((k / w) | 0) + D[d][1];
+    return x < 0 || y < 0 || x >= w || y >= h ? -1 : y * w + x;
+  };
+
+  const dirOf = (a: number, b: number): number => {
+    for (let d = 0; d < 4; d++) if (nb(a, d) === b) return d;
+    return -1;
+  };
+
+  // Compute valid cell count and geometric centroid
+  let mx0 = 0;
+  let my0 = 0;
+  let mc = 0;
   for (let k = 0; k < N; k++) {
     if (validMask[k]) {
       mx0 += k % w;
@@ -74,215 +261,540 @@ export function gen(w: number, h: number, seed: number, mn: number, mx: number, 
       mc++;
     }
   }
+  const boardMidX = mc === N ? (w - 1) * 0.5 : mx0 / (mc || 1);
+  const boardMidY = mc === N ? (h - 1) * 0.5 : my0 / (mc || 1);
 
-  const cx = mx0 / (mc || 1) + (R() - 0.5) * w * 0.12;
-  const cy = my0 / (mc || 1) + (R() - 0.5) * h * 0.12;
-  const ord = Array.from({ length: N }, (_, k) => k)
-    .filter(k => validMask[k])
-    .map(k => [k, Math.hypot((k % w - cx) / w, (((k / w) | 0) - cy) / h) + R() * 0.015] as [number, number])
-    .sort((a, b) => a[1] - b[1])
-    .map(a => a[0]);
+  // 1. Place the Royal Snake FIRST in the MIDDLE of the board
+  // Regular stages: 3-cell straight Princess; Every 10th stage (Queen): larger 5-cell (fallback 4 or 3) straight Queen
+  interface PrincessPlacement {
+    cells: number[];
+    dir: Direction;
+    score: number;
+    rayCells: number[];
+  }
 
-  const rank = new Int32Array(N);
-  ord.forEach((k, i) => (rank[k] = i));
+  let bestPrincess: PrincessPlacement | null = null;
+  const minDesiredPrincessRay = Math.max(3, Math.floor(Math.min(w, h) * 0.34));
 
-  const nb = (k: number, d: number) => {
-    const x = (k % w) + D[d][0];
-    const y = ((k / w) | 0) + D[d][1];
-    return x < 0 || y < 0 || x >= w || y >= h ? -1 : y * w + x;
-  };
+  // Search cells around center first for optimal straight royal placement
+  const centerCandidates: Array<{ k: number; dist: number }> = [];
+  for (let k = 0; k < N; k++) {
+    if (!validMask[k]) continue;
+    const x = k % w;
+    const y = (k / w) | 0;
+    const dist = Math.hypot(x - boardMidX, y - boardMidY);
+    centerCandidates.push({ k, dist });
+  }
+  centerCandidates.sort((a, b) => a.dist - b.dist);
 
-  const dirOf = (a: number, b: number) => {
-    for (let d = 0; d < 4; d++) if (nb(a, d) === b) return d;
-    return -1;
-  };
-
-  const rayOK = (k: number, d: number, S: Set<number>) => {
-    for (let c = nb(k, d); c >= 0; c = nb(c, d)) {
-      if (own[c] >= 0 || S.has(c)) return false;
+  const searchLimit = Math.min(centerCandidates.length, 60);
+  for (let ci = 0; ci < searchLimit; ci++) {
+    const midCell = centerCandidates[ci].k;
+    const distFromCenter = centerCandidates[ci].dist;
+    const dirs: Direction[] = [0, 1, 2, 3];
+    // Shuffle directions deterministically per candidate
+    for (let i = 3; i > 0; i--) {
+      const j = (R() * (i + 1)) | 0;
+      const tmp = dirs[i];
+      dirs[i] = dirs[j];
+      dirs[j] = tmp;
     }
-    return true;
+
+    for (const d of dirs) {
+      const oppD = ((d + 2) % 4) as Direction;
+      const tail1 = nb(midCell, oppD);
+      const head1 = nb(midCell, d);
+      if (tail1 < 0 || head1 < 0 || !validMask[tail1] || !validMask[head1]) continue;
+
+      let chosenCells: number[] = [tail1, midCell, head1];
+      let headCell = head1;
+
+      if (isQueenStage) {
+        const tail2 = nb(tail1, oppD);
+        const head2 = nb(head1, d);
+        if (tail2 >= 0 && head2 >= 0 && validMask[tail2] && validMask[head2]) {
+          chosenCells = [tail2, tail1, midCell, head1, head2];
+          headCell = head2;
+        } else if (tail2 >= 0 && validMask[tail2]) {
+          chosenCells = [tail2, tail1, midCell, head1];
+        } else if (head2 >= 0 && validMask[head2]) {
+          chosenCells = [tail1, midCell, head1, head2];
+          headCell = head2;
+        }
+      }
+
+      const rayCells: number[] = [];
+      let validRayCount = 0;
+      for (let c = nb(headCell, d); c >= 0; c = nb(c, d)) {
+        rayCells.push(c);
+        if (validMask[c]) validRayCount++;
+      }
+
+      if (rayCells.length < 2) continue;
+      // Score strongly rewards dead-center placement + long exit corridor + Queen 5-cell length
+      const lenBonus = isQueenStage ? chosenCells.length * 160 : 0;
+      const rayBonus =
+        validRayCount >= minDesiredPrincessRay
+          ? 240 + validRayCount * 8
+          : validRayCount * 24 + rayCells.length * 4;
+      const sc = lenBonus + rayBonus - distFromCenter * 38 + R() * 8;
+      if (!bestPrincess || sc > bestPrincess.score) {
+        bestPrincess = {
+          cells: chosenCells,
+          dir: d,
+          score: sc,
+          rayCells
+        };
+      }
+    }
+    if (
+      bestPrincess &&
+      ci >= 8 &&
+      bestPrincess.rayCells.length >= minDesiredPrincessRay &&
+      (!isQueenStage || bestPrincess.cells.length >= 5)
+    ) {
+      break;
+    }
+  }
+
+  // Track Princess/Queen exit ray & transitive chain ray masks
+  const princessRayMask = new Uint8Array(N);
+  const chainRayMask = new Uint8Array(N);
+  const isInChain: boolean[] = [];
+  let chainCount = 0;
+  let directBlockersOfPrincess = 0;
+  const princessRayList: number[] = [];
+
+  if (bestPrincess) {
+    const pid = A.length;
+    bestPrincess.cells.forEach((k) => (own[k] = pid));
+    A.push({
+      id: pid,
+      c: bestPrincess.cells.map((k) => [k % w, (k / w) | 0]),
+      d: bestPrincess.dir,
+      isPrincess: true,
+      isQueen: isQueenStage || undefined,
+      color: isQueenStage ? '#f59e0b' : '#f472b6'
+    });
+    isInChain.push(false); // Princess/Queen itself isn't counted as one of her own blockers
+    for (const rc of bestPrincess.rayCells) {
+      princessRayMask[rc] = 1;
+      chainRayMask[rc] = 1;
+      if (validMask[rc]) princessRayList.push(rc);
+    }
+  }
+
+  // O(1) stamp array for walk membership (avoids Set allocations inside hot loop)
+  const walkStamp = new Int32Array(N);
+  let stampSeq = 1;
+
+  // Measure clear ray length from head k in direction d (must touch NO own[] or active walk)
+  const inspectRay = (k: number, d: number, activeStamp: number): { ok: boolean; totalLen: number; validLen: number } => {
+    let totalLen = 0;
+    let validLen = 0;
+    for (let c = nb(k, d); c >= 0; c = nb(c, d)) {
+      if (own[c] >= 0 || walkStamp[c] === activeStamp) {
+        return { ok: false, totalLen: 0, validLen: 0 };
+      }
+      totalLen++;
+      if (validMask[c]) validLen++;
+    }
+    return { ok: true, totalLen, validLen };
   };
 
-  const orient = (p: number[], S: Set<number>): [number, Direction] | null => {
-    const m = p.length;
-    const o: [number, Direction][] = [];
-    const dA = dirOf(p[m - 2], p[m - 1]);
-    const dB = dirOf(p[1], p[0]);
-    if (dA >= 0 && rayOK(p[m - 1], dA, S)) o.push([0, dA as Direction]);
-    if (dB >= 0 && rayOK(p[0], dB, S)) o.push([1, dB as Direction]);
-    return o.length ? o[(R() * o.length) | 0] : null;
-  };
+  const minLine = Math.max(3, Math.min(7, Math.floor(Math.min(w, h) * 0.24)));
+  const minRequiredLen = Math.max(2, Math.min(mn, 3));
+  const targetRatio = Math.max(
+    isHard ? 0.55 : 0.30,
+    walkTuning?.targetChainRatio ?? (isHard ? 0.55 : 0.30)
+  );
+  const turnBiasWt = walkTuning?.turnBias ?? 3.4;
+  const coilBiasWt = walkTuning?.coilBias ?? 2.5;
+  const minLineBonusWt = walkTuning?.minLineBias ?? 2.4;
+  const targetDirectBlockers = Math.min(
+    Math.max(2, princessRayList.length),
+    isHard ? 5 : 4
+  );
 
-  const put = (p: number[], rev: boolean | number, d: Direction) => {
+  // Add accepted snake & update chainRayMask if it blocks Princess or any existing chain snake
+  const commitSnake = (p: number[], rev: boolean, d: Direction) => {
     const id = A.length;
     const path = rev ? [...p].reverse() : p;
-    path.forEach(k => (own[k] = id));
+    let hitsPrincessRay = false;
+    let hitsChainRay = false;
+
+    for (const k of path) {
+      own[k] = id;
+      if (princessRayMask[k]) hitsPrincessRay = true;
+      if (chainRayMask[k]) hitsChainRay = true;
+    }
+
+    if (hitsPrincessRay) directBlockersOfPrincess++;
+    const joinsChain = hitsPrincessRay || hitsChainRay;
+    isInChain.push(joinsChain);
+
+    if (joinsChain) {
+      chainCount++;
+      const hd = path[path.length - 1];
+      for (let c = nb(hd, d); c >= 0; c = nb(c, d)) {
+        chainRayMask[c] = 1;
+      }
+    }
+
     A.push({
       id,
-      c: path.map(k => [(k % w), (k / w) | 0]),
+      c: path.map((k) => [k % w, (k / w) | 0]),
       d,
       color: PALETTE[id % PALETTE.length]
     });
   };
 
-  const bw = (w + h) * 0.25;
+  interface WalkResult {
+    p: number[];
+    rev: boolean;
+    dir: Direction;
+    sc: number;
+    hitsChain: boolean;
+  }
 
-  const walk = (s: number) => {
-    const L = mn + ((R() * (mx - mn + 1)) | 0);
-    const p = [s];
-    const S = new Set(p);
-    let best: { p: number[]; o: [number, Direction]; sc?: number } | null = null;
+  const runWalk = (s: number, crossPrincessPhase: boolean): WalkResult | null => {
+    const targetLen = Math.max(2, mn + ((R() * (mx - mn + 1)) | 0));
+    const walkId = ++stampSeq;
+    const p: number[] = [s];
+    walkStamp[s] = walkId;
+
     let last = -1;
+    let turns = 0;
+    let hugs = 0;
+    let pRayHits = princessRayMask[s] ? 1 : 0;
+    let cRayHits = chainRayMask[s] ? 1 : 0;
+
+    // Count hugs at start cell
+    for (let d = 0; d < 4; d++) {
+      const z = nb(s, d);
+      if (z >= 0 && own[z] >= 0) hugs++;
+    }
+
+    let best: WalkResult | null = null;
+
+    const evaluateCurrentWalk = () => {
+      const m = p.length;
+      if (m < 2) return;
+
+      const dA = dirOf(p[m - 2], p[m - 1]);
+      const dB = dirOf(p[1], p[0]);
+
+      const rayA = dA >= 0 ? inspectRay(p[m - 1], dA, walkId) : { ok: false, totalLen: 0, validLen: 0 };
+      const rayB = dB >= 0 ? inspectRay(p[0], dB, walkId) : { ok: false, totalLen: 0, validLen: 0 };
+
+      let chosenRev = false;
+      let chosenDir: Direction = 0;
+      let chosenRayLen = 0;
+      let chosenValidRay = 0;
+      let hasValidEnd = false;
+
+      const scoreEnd = (ray: { ok: boolean; totalLen: number; validLen: number }) => {
+        if (!ray.ok) return -1e9;
+        const meetsMin = ray.totalLen >= minLine ? 1 : 0;
+        // Prefer heads whose line is >= minLine so they point into the board and can be blocked by later snakes
+        return meetsMin * 1000 + Math.min(12, ray.validLen) * 18 + Math.min(12, ray.totalLen) * 6;
+      };
+
+      const scA = scoreEnd(rayA);
+      const scB = scoreEnd(rayB);
+
+      if (rayA.ok && rayB.ok) {
+        hasValidEnd = true;
+        if (Math.abs(scA - scB) < 4 && R() < 0.5) {
+          chosenRev = true;
+          chosenDir = dB as Direction;
+          chosenRayLen = rayB.totalLen;
+          chosenValidRay = rayB.validLen;
+        } else if (scB > scA) {
+          chosenRev = true;
+          chosenDir = dB as Direction;
+          chosenRayLen = rayB.totalLen;
+          chosenValidRay = rayB.validLen;
+        } else {
+          chosenRev = false;
+          chosenDir = dA as Direction;
+          chosenRayLen = rayA.totalLen;
+          chosenValidRay = rayA.validLen;
+        }
+      } else if (rayA.ok) {
+        hasValidEnd = true;
+        chosenRev = false;
+        chosenDir = dA as Direction;
+        chosenRayLen = rayA.totalLen;
+        chosenValidRay = rayA.validLen;
+      } else if (rayB.ok) {
+        hasValidEnd = true;
+        chosenRev = true;
+        chosenDir = dB as Direction;
+        chosenRayLen = rayB.totalLen;
+        chosenValidRay = rayB.validLen;
+      }
+
+      if (!hasValidEnd) return;
+
+      // Length satisfaction
+      const lenReward = m >= mn ? m * 10 : m >= minRequiredLen ? m * 4 - 40 : m * 2 - 120;
+      // minLine preference
+      const lineReward = chosenRayLen >= minLine ? 140 + Math.min(8, chosenValidRay) * 8 : chosenRayLen * 6;
+      // Crossing Princess ray (encourage crossing with 1-2 cells, penalize monopolizing ray)
+      const princessReward =
+        pRayHits > 0
+          ? (crossPrincessPhase || directBlockersOfPrincess < targetDirectBlockers ? 260 : 85) -
+            Math.max(0, pRayHits - 2) * 110
+          : 0;
+      // Blocking chain rays
+      const chainReward = cRayHits > 0 ? 130 + Math.min(2, cRayHits) * 18 : 0;
+      // Coiling & turning bias
+      const coilReward = turns * 14 + hugs * 11;
+
+      const totalSc = lenReward + lineReward + princessReward + chainReward + coilReward;
+      if (!best || totalSc > best.sc) {
+        best = {
+          p: [...p],
+          rev: chosenRev,
+          dir: chosenDir,
+          sc: totalSc,
+          hitsChain: pRayHits > 0 || cRayHits > 0
+        };
+      }
+    };
 
     for (;;) {
-      const m = p.length;
-      if (m >= 2) {
-        const o = orient(p, S);
-        if (o) {
-          best = { p: [...p], o };
-          if (m >= mn && R() < 0.03) break;
-        }
-      }
-      if (m >= L) break;
+      evaluateCurrentWalk();
+      if (p.length >= targetLen) break;
 
-      const e = p[m - 1];
-      const cs: [number, number, number][] = [];
+      const e = p[p.length - 1];
+      const cs: Array<[number, number, number]> = [];
       let tw = 0;
 
       for (let d = 0; d < 4; d++) {
         const c = nb(e, d);
-        if (c < 0 || !validMask[c] || own[c] >= 0 || S.has(c)) continue;
-        let wt = (d === last ? 2.5 : 1) * Math.exp(-Math.max(0, rank[c] - rank[s]) / bw);
-        if (m >= mn && rayOK(c, d, S)) wt *= 6;
+        if (c < 0 || !validMask[c] || own[c] >= 0 || walkStamp[c] === walkId) continue;
+
+        // 1. Bias to turn often (instead of going straight)
+        let wt = last >= 0 ? (d !== last ? turnBiasWt : 0.65) : 1.0;
+
+        // 2. Bias to hug cells next to already-placed snakes so snakes coil around each other
+        let adjOccupied = 0;
+        let adjFree = 0;
+        for (let nd = 0; nd < 4; nd++) {
+          const zn = nb(c, nd);
+          if (zn < 0) continue;
+          if (own[zn] >= 0) adjOccupied++;
+          else if (validMask[zn] && walkStamp[zn] !== walkId) adjFree++;
+        }
+        wt *= 1 + adjOccupied * coilBiasWt;
+        // Slight penalty for pinching off dead-end singletons
+        if (adjFree === 0 && p.length + 1 < mn) wt *= 0.35;
+
+        // 3. Bias crossing Princess exit line (without hogging multiple cells along it)
+        if (princessRayMask[c]) {
+          if (pRayHits === 0) {
+            wt *= crossPrincessPhase || directBlockersOfPrincess < targetDirectBlockers ? 14 : 4.5;
+          } else if (pRayHits >= 2) {
+            wt *= 0.18;
+          } else {
+            wt *= 0.6;
+          }
+        } else if (chainRayMask[c]) {
+          // Bias stepping onto chain rays so this snake enters the Princess blocker chain
+          wt *= cRayHits === 0 ? 5.5 : 1.4;
+        }
+
+        // Slight inward bias when near minLen so head ends point inward with ray >= minLine
+        if (p.length + 1 >= minRequiredLen) {
+          const rCheck = inspectRay(c, d, walkId);
+          if (rCheck.ok && rCheck.totalLen >= minLine) wt *= minLineBonusWt;
+        }
+
         cs.push([d, c, wt]);
         tw += wt;
       }
 
-      if (!cs.length) break;
+      if (!cs.length || tw <= 0) break;
       let r = R() * tw;
-      let q = cs[0];
-      for (const x of cs) {
-        r -= x[2];
+      let chosen = cs[0];
+      for (const item of cs) {
+        r -= item[2];
         if (r <= 0) {
-          q = x;
+          chosen = item;
           break;
         }
       }
-      p.push(q[1]);
-      S.add(q[1]);
-      last = q[0];
+
+      const [nextDir, nextCell] = chosen;
+      if (last >= 0 && nextDir !== last) turns++;
+      for (let nd = 0; nd < 4; nd++) {
+        const zn = nb(nextCell, nd);
+        if (zn >= 0 && own[zn] >= 0) hugs++;
+      }
+      if (princessRayMask[nextCell]) pRayHits++;
+      if (chainRayMask[nextCell]) cRayHits++;
+
+      p.push(nextCell);
+      walkStamp[nextCell] = walkId;
+      last = nextDir;
     }
 
-    if (!best) return null;
-    const S2 = new Set(best.p);
+    evaluateCurrentWalk();
+    const chosenWalk = best as WalkResult | null;
+    if (!chosenWalk) return null;
+
+    // Penalize creating isolated 1-cell pockets around chosen walk
+    const finalWalkId = ++stampSeq;
+    for (const k of chosenWalk.p) walkStamp[k] = finalWalkId;
     let dang = 0;
-    for (const k of best.p) {
+    for (const k of chosenWalk.p) {
       for (let d = 0; d < 4; d++) {
         const c = nb(k, d);
-        if (c < 0 || !validMask[c] || own[c] >= 0 || S2.has(c)) continue;
-        let f = 0;
+        if (c < 0 || !validMask[c] || own[c] >= 0 || walkStamp[c] === finalWalkId) continue;
+        let openNbrs = 0;
         for (let e = 0; e < 4; e++) {
           const z = nb(c, e);
-          if (z >= 0 && validMask[z] && own[z] < 0 && !S2.has(z)) f++;
+          if (z >= 0 && validMask[z] && own[z] < 0 && walkStamp[z] !== finalWalkId) openNbrs++;
         }
-        if (f < 2) dang++;
+        if (openNbrs < 1) dang++;
       }
     }
-    best.sc = best.p.length - 40 * dang;
-    return best;
+    chosenWalk.sc -= dang * 32;
+    return chosenWalk;
   };
 
-  for (const s of ord) {
-    if (own[s] >= 0) continue;
-    let best: { p: number[]; o: [number, Direction]; sc?: number } | null = null;
-    for (let t = 0; t < 20; t++) {
-      const b = walk(s);
-      if (b && (!best || (b.sc ?? 0) > (best.sc ?? 0))) best = b;
+  const tryPlaceFromSeed = (s: number, attempts: number, crossPrincessPhase: boolean): boolean => {
+    if (!validMask[s] || own[s] >= 0) return false;
+    let best: WalkResult | null = null;
+    for (let t = 0; t < attempts; t++) {
+      const b = runWalk(s, crossPrincessPhase);
+      if (b && (!best || b.sc > best.sc)) best = b;
     }
-    if (best && best.p.length >= 2) {
-      put(best.p, best.o[0], best.o[1]);
-    } else {
-      // Try to find an adjacent available cell to form at least a 2-cell arrow with a visible tail
-      let placed = false;
-      for (let d = 0; d < 4; d++) {
-        const next = nb(s, d);
-        if (next >= 0 && validMask[next] && own[next] < 0) {
-          for (let exitD = 0; exitD < 4; exitD++) {
-            if (rayOK(next, exitD, new Set([s, next]))) {
-              put([s, next], 0, exitD as Direction);
-              placed = true;
-              break;
-            }
-          }
-          if (placed) break;
-        }
-      }
-      if (!placed) {
-        for (let d = 0; d < 4; d++) {
-          if (rayOK(s, d, new Set([s]))) {
-            const backD = (d + 2) % 4;
-            const back = nb(s, backD);
-            if (back >= 0 && validMask[back] && own[back] < 0) {
-              put([back, s], 0, d as Direction);
-              placed = true;
-              break;
-            }
-          }
-        }
-      }
-      if (!placed) {
-        // Fallback with exit ray
-        for (let d = 0; d < 4; d++) {
-          if (rayOK(s, d, new Set([s]))) {
-            put([s], 0, d as Direction);
-            break;
-          }
-        }
+    if (!best || best.p.length < 2) return false;
+
+    // Protect target chain percentage from being diluted by late unchained rim filler snakes
+    const projectedRatio = (chainCount + (best.hitsChain ? 1 : 0)) / (A.length + 1);
+    const minDensitySnakes = Math.max(8, Math.floor(mc / Math.max(4, mx * 0.75)));
+    if (!best.hitsChain && A.length >= minDensitySnakes && projectedRatio < targetRatio + 0.04) {
+      return false;
+    }
+
+    commitSnake(best.p, best.rev, best.dir);
+    return true;
+  };
+
+  // Phase 1: Force multiple distinct snakes to cross the Princess's exit line
+  // Start walks next to/on Princess ray cells (ordered outward from Princess head)
+  const phase1Seeds: number[] = [];
+  const seenSeed = new Uint8Array(N);
+  for (const rc of princessRayList) {
+    for (let d = 0; d < 4; d++) {
+      const adj = nb(rc, d);
+      if (adj >= 0 && validMask[adj] && own[adj] < 0 && !princessRayMask[adj] && !seenSeed[adj]) {
+        seenSeed[adj] = 1;
+        phase1Seeds.push(adj);
       }
     }
   }
+  for (const rc of princessRayList) {
+    if (!seenSeed[rc]) {
+      seenSeed[rc] = 1;
+      phase1Seeds.push(rc);
+    }
+  }
 
-  // Post-processing: Extend any isolated arrows to ensure visible tails
-  for (let ch = 1, g = 0; ch && g < 8; g++) {
-    ch = 0;
+  for (const s of phase1Seeds) {
+    if (directBlockersOfPrincess >= targetDirectBlockers) break;
+    tryPlaceFromSeed(s, 14, true);
+  }
+
+  // Phase 2: Iteratively grow chain & coil outward in reverse order around existing snakes
+  // Repeatedly pick unoccupied cells on chain rays or hugging existing snakes
+  const maxIterations = mc * 2;
+  let iter = 0;
+  let stalledPasses = 0;
+
+  while (iter < maxIterations && stalledPasses < 2) {
+    let placedThisPass = 0;
+
+    // Collect prioritized frontier cells
+    const chainFrontier: number[] = [];
+    const hugFrontier: number[] = [];
+    const centerRest: Array<[number, number]> = [];
+
     for (let k = 0; k < N; k++) {
-      if (own[k] >= 0 || !validMask[k]) continue;
+      if (!validMask[k] || own[k] >= 0) continue;
+      let hasSnakeNbr = false;
       for (let d = 0; d < 4; d++) {
-        const n = nb(k, d);
-        if (n < 0 || own[n] < 0) continue;
-        const i = own[n];
-        const a = A[i];
-        const t = a.c[0];
-        if (t[1] * w + t[0] !== n || (a.c.length === 1 && dirOf(k, n) !== a.d)) continue;
-        a.c.unshift([k % w, (k / w) | 0]);
-        own[k] = i;
-        if (solve(A, w, h).ok) {
-          ch = 1;
+        const z = nb(k, d);
+        if (z >= 0 && own[z] >= 0) {
+          hasSnakeNbr = true;
           break;
         }
-        a.c.shift();
-        own[k] = -1;
+      }
+      if (chainRayMask[k] || princessRayMask[k]) {
+        chainFrontier.push(k);
+      } else if (hasSnakeNbr) {
+        hugFrontier.push(k);
+      } else {
+        const dist = Math.hypot(((k % w) - boardMidX) / w, (((k / w) | 0) - boardMidY) / h);
+        centerRest.push([k, dist + R() * 0.03]);
       }
     }
-  }
 
-  // Ensure every single arrow has at least 2 coordinate points so all have clear tails
-  for (let i = 0; i < A.length; i++) {
-    const a = A[i];
-    if (a.c.length === 1) {
-      const hd = a.c[0];
-      const backD = (a.d + 2) % 4;
-      const bx = hd[0] + D[backD][0];
-      const by = hd[1] + D[backD][1];
-      if (bx >= 0 && by >= 0 && bx < w && by < h && validMask[by * w + bx] && own[by * w + bx] < 0) {
-        a.c.unshift([bx, by]);
-        own[by * w + bx] = a.id;
+    // Shuffle chainFrontier & hugFrontier slightly for natural organic variation
+    const shuffleArr = (arr: number[]) => {
+      for (let i = arr.length - 1; i > 0; i--) {
+        const j = (R() * (i + 1)) | 0;
+        const tmp = arr[i];
+        arr[i] = arr[j];
+        arr[j] = tmp;
       }
+    };
+    shuffleArr(chainFrontier);
+    shuffleArr(hugFrontier);
+    centerRest.sort((a, b) => a[1] - b[1]);
+
+    const orderedBatch = [
+      ...chainFrontier,
+      ...hugFrontier,
+      ...centerRest.map((x) => x[0])
+    ];
+
+    for (const s of orderedBatch) {
+      if (own[s] >= 0) continue;
+      iter++;
+      if (tryPlaceFromSeed(s, 10, directBlockersOfPrincess < targetDirectBlockers)) {
+        placedThisPass++;
+      }
+      if (iter >= maxIterations) break;
+    }
+
+    if (placedThisPass === 0) {
+      stalledPasses++;
+    } else {
+      stalledPasses = 0;
     }
   }
 
   return A;
+}
+
+export function gen(
+  w: number,
+  h: number,
+  seed: number,
+  mn: number,
+  mx: number,
+  mask?: Uint8Array | null,
+  isHard: boolean = false,
+  isQueenStage: boolean = false
+): Arrow[] {
+  const N = w * h;
+  const validMask = mask || new Uint8Array(N).fill(1);
+  return genCandidate(w, h, seed, mn, mx, validMask, isHard, isQueenStage);
 }
 
 export function generateGuaranteedPuzzle(
@@ -291,23 +803,118 @@ export function generateGuaranteedPuzzle(
   seed: number,
   minLen: number,
   maxLen: number,
-  mask?: Uint8Array | null
-): { arrows: Arrow[]; depth: number } {
-  let curSeed = seed;
-  let attempts = 0;
-  while (attempts < 50) {
-    const arrows = gen(w, h, curSeed, minLen, maxLen, mask);
-    const result = solve(arrows, w, h);
-    if (result.ok) {
-      return { arrows, depth: result.rounds };
+  mask?: Uint8Array | null,
+  options?: GeneratePuzzleOptions
+): GeneratedPuzzleResult {
+  const N = w * h;
+  const validMask = mask || new Uint8Array(N).fill(1);
+  const isHard = Boolean(options?.isHard);
+  const isQueenStage = Boolean(options?.isQueenStage);
+  const maxCandidates = Math.max(1, Math.min(40, options?.candidateCount ?? 40));
+  const requiredChainRatio = Math.max(
+    isHard ? 0.55 : 0.30,
+    options?.targetChainRatio ?? (isHard ? 0.55 : 0.30)
+  );
+  const minDirectBlockers = 2;
+  const walkTuning = {
+    targetChainRatio: requiredChainRatio,
+    turnBias: options?.turnBias,
+    coilBias: options?.coilBias,
+    minLineBias: options?.minLineBias
+  };
+
+  let bestResult: (GeneratedPuzzleResult & { fitScore: number }) | null = null;
+  const startMs = typeof performance !== 'undefined' ? performance.now() : Date.now();
+
+  for (let i = 0; i < maxCandidates; i++) {
+    // Bound worst-case wall time on huge 36x48 grids once we already have strong valid candidates
+    const nowMs = typeof performance !== 'undefined' ? performance.now() : Date.now();
+    if (i >= 18 && bestResult && bestResult.fitScore >= 100000 && nowMs - startMs > 320) {
+      break;
     }
-    curSeed = (curSeed + 37) | 0;
-    attempts++;
+
+    const candSeed = (seed + i * 2654435761 + (options?.chapter ?? 0) * 1618033) | 0;
+    const arrows = genCandidate(
+      w,
+      h,
+      candSeed,
+      minLen,
+      maxLen,
+      validMask,
+      isHard,
+      isQueenStage,
+      walkTuning
+    );
+    if (arrows.length < 3) continue;
+
+    const solved = solve(arrows, w, h);
+    if (!solved.ok) continue;
+
+    const analysis = analyzePrincessPuzzle(arrows, w, h);
+    const meetsThreshold =
+      analysis.chainRatio >= requiredChainRatio && analysis.directBlockers >= minDirectBlockers;
+
+    const fitScore =
+      (meetsThreshold ? 100000 : 0) +
+      analysis.chainRatio * 2000 +
+      Math.min(8, analysis.directBlockers) * 220 +
+      analysis.princessUnlockRound * 120 +
+      (analysis.princessUnlockRound >= Math.max(1, analysis.totalRounds - 1) ? 450 : 0) +
+      Math.min(120, arrows.length) * 6;
+
+    if (!bestResult || fitScore > bestResult.fitScore) {
+      bestResult = {
+        arrows,
+        depth: solved.rounds,
+        princessId: analysis.princessId,
+        directBlockers: analysis.directBlockers,
+        chainRatio: analysis.chainRatio,
+        blockerChainIds: Array.from(analysis.chainIds),
+        fitScore
+      };
+    }
   }
-  // Fallback to simple parameters if ultra-tight
-  const fallback = gen(w, h, curSeed + 999, Math.max(2, minLen - 1), Math.max(3, maxLen - 2), mask);
-  const fallbackResult = solve(fallback, w, h);
-  return { arrows: fallback, depth: fallbackResult.rounds || 5 };
+
+  if (bestResult) {
+    return {
+      arrows: bestResult.arrows,
+      depth: bestResult.depth,
+      princessId: bestResult.princessId,
+      directBlockers: bestResult.directBlockers,
+      chainRatio: bestResult.chainRatio,
+      blockerChainIds: bestResult.blockerChainIds
+    };
+  }
+
+  // Ultra-tight fallback with looser length bounds
+  for (let i = 0; i < 16; i++) {
+    const fbSeed = (seed + 99991 + i * 104729) | 0;
+    const fbArrows = genCandidate(w, h, fbSeed, 2, Math.max(3, maxLen - 2), validMask, isHard, isQueenStage);
+    const fbSolved = solve(fbArrows, w, h);
+    if (fbSolved.ok) {
+      const fbAnalysis = analyzePrincessPuzzle(fbArrows, w, h);
+      return {
+        arrows: fbArrows,
+        depth: fbSolved.rounds || 3,
+        princessId: fbAnalysis.princessId,
+        directBlockers: fbAnalysis.directBlockers,
+        chainRatio: fbAnalysis.chainRatio,
+        blockerChainIds: Array.from(fbAnalysis.chainIds)
+      };
+    }
+  }
+
+  const emergency = genCandidate(w, h, seed + 777, 2, 4, validMask, false, isQueenStage);
+  const emSolved = solve(emergency, w, h);
+  const emAnalysis = analyzePrincessPuzzle(emergency, w, h);
+  return {
+    arrows: emergency,
+    depth: emSolved.rounds || 2,
+    princessId: emAnalysis.princessId,
+    directBlockers: emAnalysis.directBlockers,
+    chainRatio: emAnalysis.chainRatio,
+    blockerChainIds: Array.from(emAnalysis.chainIds)
+  };
 }
 
 import {
@@ -844,44 +1451,140 @@ export const STAGE_CONFIGS: StageConfig[] = [
   }
 ];
 
+export const MAX_STAGE_ID = 2000;
+
+export function rasterForStage(sh: PictureShape, stageId: number): Uint8Array {
+  const base = raster(sh);
+  if (stageId <= 50) return base;
+  const chapter = Math.floor((stageId - 1) / 100) + 1;
+  const flipX = chapter % 2 === 0;
+  if (!flipX) return base;
+
+  const mirrored = new Uint8Array(sh.w * sh.h);
+  for (let y = 0; y < sh.h; y++) {
+    for (let x = 0; x < sh.w; x++) {
+      mirrored[y * sh.w + (sh.w - 1 - x)] = base[y * sh.w + x];
+    }
+  }
+  return mirrored;
+}
+
 /**
- * Returns stage configuration for any stage id 1..50+
+ * Returns stage configuration for any stage id 1..2000.
+ * Organizes all 2,000 stages into twenty 100-stage chapters with repeating
+ * 5-tier difficulty curves (Very Easy -> Easy -> Medium -> Hard -> Extreme)
+ * and escalating chapter difficulty baselines.
+ * Every 10th stage features a larger Royal Queen Snake with high rescue rewards.
  */
 export function getStageConfig(stageId: number): StageConfig {
-  if (stageId <= STAGE_CONFIGS.length) {
-    const base = STAGE_CONFIGS[stageId - 1];
-    // If even stage, ensure shape is linked
-    if (stageId % 2 === 0) {
-      const sh = getShapeForStage(stageId);
+  const id = Math.max(1, Math.min(MAX_STAGE_ID, Math.floor(Number.isFinite(stageId) ? stageId : 1)));
+  const isQueenStage = id % 10 === 0;
+  const profile = getChapterDifficultyProfile(id, 0);
+
+  if (id <= STAGE_CONFIGS.length) {
+    const base = STAGE_CONFIGS[id - 1];
+    if (id % 2 === 0) {
+      const sh = getShapeForStage(id);
       if (sh) {
         return {
           ...base,
           w: sh.w,
           h: sh.h,
+          chapter: profile.chapter,
+          stageInChapter: profile.stageInChapter,
+          difficultyBand: profile.band,
+          difficultyLabel: profile.bandLabel,
+          isQueenStage,
           shapeMask: sh.n.toLowerCase()
         };
       }
     }
-    return base;
+    return {
+      ...base,
+      chapter: profile.chapter,
+      stageInChapter: profile.stageInChapter,
+      difficultyBand: profile.band,
+      difficultyLabel: profile.bandLabel,
+      isQueenStage
+    };
   }
-  const extra = stageId - STAGE_CONFIGS.length;
-  const isEven = stageId % 2 === 0;
-  const sh = isEven ? getShapeForStage(stageId) : undefined;
-  const w = sh ? sh.w : Math.min(36, 32 + Math.floor(extra / 2));
-  const h = sh ? sh.h : Math.min(48, 42 + extra);
+
+  const tier = Math.min(
+    5,
+    Math.max(
+      1,
+      profile.band === 'very_easy'
+        ? 1
+        : profile.band === 'easy'
+        ? 2
+        : profile.band === 'medium'
+        ? 3
+        : profile.band === 'hard'
+        ? 4
+        : 5
+    )
+  ) as 1 | 2 | 3 | 4 | 5;
+
+  const isEven = id % 2 === 0;
+  const sh = isEven ? getShapeForStage(id) : undefined;
+  const baseBandW =
+    profile.band === 'very_easy'
+      ? 18
+      : profile.band === 'easy'
+      ? 20
+      : profile.band === 'medium'
+      ? 23
+      : profile.band === 'hard'
+      ? 25
+      : 27;
+  const baseBandH =
+    profile.band === 'very_easy'
+      ? 22
+      : profile.band === 'easy'
+      ? 25
+      : profile.band === 'medium'
+      ? 29
+      : profile.band === 'hard'
+      ? 33
+      : 35;
+
+  const w = sh
+    ? sh.w
+    : Math.min(36, baseBandW + profile.extraGridCols + ((id * 3) % 3));
+  const h = sh
+    ? sh.h
+    : Math.min(46, baseBandH + profile.extraGridRows + ((id * 5) % 4));
+  const minLen = profile.baseMinLen;
+  const maxLen = profile.baseMaxLen;
+
+  const title = isQueenStage
+    ? sh
+      ? `Royal Queen: ${sh.n}`
+      : `Royal Queen · ${profile.chapterName}`
+    : sh
+    ? `${sh.n} · ${profile.chapterName}`
+    : `${profile.chapterName} #${profile.stageInChapter}`;
+
   return {
-    id: stageId,
-    name: sh ? `${sh.n} (Exosphere ${extra})` : `Exosphere ${extra}`,
-    tier: 5,
-    tierName: "Grandmaster",
+    id,
+    name: title,
+    tier,
+    tierName: `Ch.${profile.chapter} ${profile.bandLabel}`,
+    chapter: profile.chapter,
+    stageInChapter: profile.stageInChapter,
+    difficultyBand: profile.band,
+    difficultyLabel: profile.bandLabel,
     w,
     h,
-    minLen: 8,
-    maxLen: 28,
-    parTime: Math.min(360, 240 + extra * 10),
+    minLen,
+    maxLen,
+    parTime: Math.min(340, 125 + profile.chapter * 4 + profile.stageInChapter),
     lives: 3,
-    hints: 1,
-    description: `Procedural Infinite Grandmaster Stage ${stageId}.`,
+    hints: isQueenStage ? 2 : profile.band === 'very_easy' ? 3 : profile.band === 'easy' ? 2 : 1,
+    isQueenStage,
+    description: isQueenStage
+      ? `Stage ${id} (Ch.${profile.chapter} ${profile.bandLabel}) Royal Queen Boss: Free the Giant Royal Queen Snake for High Rewards!`
+      : `Stage ${id} · Chapter ${profile.chapter} (${profile.bandLabel}): ${profile.chapterName}.`,
     shapeMask: sh ? sh.n.toLowerCase() : undefined
   };
 }

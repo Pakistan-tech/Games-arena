@@ -1,0 +1,526 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // 1. Global Safety Net (Default Deny)
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // 2. Reusable Hardened Primitives
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 3 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidNameKey(key) {
+      return key is string && key.size() >= 3 && key.size() <= 20 && key.matches('^[a-z0-9_ .-]+$');
+    }
+
+    function isOwner(playerId) {
+      return isSignedIn() && isValidId(playerId) && request.auth.uid == playerId;
+    }
+
+    // 3. Entity Validation Blueprints
+    function isValidPlayerPublic(data) {
+      return data.keys().hasAll([
+        'uid',
+        'displayName',
+        'displayNameLower',
+        'avatarUrl',
+        'bio',
+        'authProvider',
+        'level',
+        'rankTitle',
+        'totalScore',
+        'weeklyScore',
+        'monthlyScore',
+        'weekBucket',
+        'monthBucket',
+        'highestStageCompleted',
+        'totalSnakesCleared',
+        'highestCombo',
+        'totalBombsCollected',
+        'totalBombsUsed',
+        'gamesPlayed',
+        'gamesWon',
+        'bestCompletionTimeSec',
+        'achievementsCount',
+        'friendCode',
+        'scoreAchievedAt',
+        'createdAt',
+        'updatedAt'
+      ])
+      && data.keys().hasOnly([
+        'uid',
+        'displayName',
+        'displayNameLower',
+        'avatarUrl',
+        'bio',
+        'authProvider',
+        'level',
+        'rankTitle',
+        'totalScore',
+        'weeklyScore',
+        'monthlyScore',
+        'weekBucket',
+        'monthBucket',
+        'highestStageCompleted',
+        'totalSnakesCleared',
+        'highestCombo',
+        'totalBombsCollected',
+        'totalBombsUsed',
+        'gamesPlayed',
+        'gamesWon',
+        'bestCompletionTimeSec',
+        'achievementsCount',
+        'friendCode',
+        'lastSubmissionId',
+        'scoreAchievedAt',
+        'createdAt',
+        'updatedAt'
+      ])
+      && data.uid is string
+      && data.uid == request.auth.uid
+      && isValidId(data.uid)
+      && data.displayName is string
+      && data.displayName.size() >= 3
+      && data.displayName.size() <= 20
+      && data.displayName.matches('^[a-zA-Z0-9_ .-]+$')
+      && data.displayNameLower is string
+      && isValidNameKey(data.displayNameLower)
+      && data.avatarUrl is string
+      && data.avatarUrl.size() <= 65000
+      && data.bio is string
+      && data.bio.size() <= 160
+      && data.authProvider is string
+      && data.authProvider in ['google', 'facebook', 'guest']
+      && data.level is int
+      && data.level >= 1
+      && data.level <= 999
+      && data.rankTitle is string
+      && data.rankTitle.size() >= 1
+      && data.rankTitle.size() <= 40
+      && data.totalScore is int
+      && data.totalScore >= 0
+      && data.totalScore <= 50000000
+      && data.weeklyScore is int
+      && data.weeklyScore >= 0
+      && data.weeklyScore <= data.totalScore
+      && data.monthlyScore is int
+      && data.monthlyScore >= 0
+      && data.monthlyScore <= data.totalScore
+      && data.weekBucket is string
+      && data.weekBucket.size() >= 4
+      && data.weekBucket.size() <= 12
+      && data.monthBucket is string
+      && data.monthBucket.size() >= 4
+      && data.monthBucket.size() <= 10
+      && data.highestStageCompleted is int
+      && data.highestStageCompleted >= 0
+      && data.highestStageCompleted <= 2000
+      && data.totalSnakesCleared is int
+      && data.totalSnakesCleared >= 0
+      && data.highestCombo is int
+      && data.highestCombo >= 0
+      && data.highestCombo <= 500
+      && data.totalBombsCollected is int
+      && data.totalBombsCollected >= 0
+      && data.totalBombsUsed is int
+      && data.totalBombsUsed >= 0
+      && data.gamesPlayed is int
+      && data.gamesPlayed >= 0
+      && data.gamesWon is int
+      && data.gamesWon >= 0
+      && data.gamesWon <= data.gamesPlayed
+      && data.bestCompletionTimeSec is number
+      && data.bestCompletionTimeSec >= 0
+      && data.achievementsCount is int
+      && data.achievementsCount >= 0
+      && data.achievementsCount <= 100
+      && data.friendCode is string
+      && data.friendCode.size() >= 4
+      && data.friendCode.size() <= 16
+      && (!('lastSubmissionId' in data) || (data.lastSubmissionId is string && isValidId(data.lastSubmissionId)))
+      && data.scoreAchievedAt is timestamp
+      && data.createdAt is timestamp
+      && data.updatedAt is timestamp;
+    }
+
+    function isValidUsernameClaim(data) {
+      return data.keys().hasAll(['uid', 'displayName', 'updatedAt'])
+      && data.keys().hasOnly(['uid', 'displayName', 'updatedAt'])
+      && data.uid is string
+      && data.uid == request.auth.uid
+      && isValidId(data.uid)
+      && data.displayName is string
+      && data.displayName.size() >= 3
+      && data.displayName.size() <= 20
+      && data.updatedAt == request.time;
+    }
+
+    function isValidPlayerPrivate(data) {
+      return data.keys().hasAll([
+        'uid',
+        'authProvider',
+        'currentStageId',
+        'coins',
+        'savedBombs',
+        'stageProgress',
+        'achievements',
+        'friendUids',
+        'recentMatches',
+        'updatedAt'
+      ])
+      && data.keys().hasOnly([
+        'uid',
+        'email',
+        'authProvider',
+        'currentStageId',
+        'coins',
+        'savedBombs',
+        'stageProgress',
+        'achievements',
+        'friendUids',
+        'recentMatches',
+        'totalPlayTimeSec',
+        'totalCleanTaps',
+        'totalMistakes',
+        'highestSingleScore',
+        'claimedMilestones',
+        'adaptiveProfile',
+        'analytics',
+        'updatedAt'
+      ])
+      && data.uid is string
+      && data.uid == request.auth.uid
+      && isValidId(data.uid)
+      && (!('email' in data) || (data.email is string && data.email.size() <= 160))
+      && data.authProvider is string
+      && data.authProvider in ['google', 'facebook', 'guest']
+      && data.currentStageId is int
+      && data.currentStageId >= 1
+      && data.currentStageId <= 2000
+      && data.coins is int
+      && data.coins >= 0
+      && data.coins <= 10000000
+      && data.savedBombs is list
+      && data.savedBombs.size() <= 200
+      && (data.savedBombs.size() == 0 || data.savedBombs[0] is map)
+      && data.stageProgress is map
+      && data.stageProgress.size() <= 2000
+      && data.achievements is list
+      && data.achievements.size() <= 100
+      && (data.achievements.size() == 0 || data.achievements[0] is string)
+      && data.friendUids is list
+      && data.friendUids.size() <= 100
+      && (data.friendUids.size() == 0 || data.friendUids[0] is string)
+      && data.recentMatches is list
+      && data.recentMatches.size() <= 50
+      && (data.recentMatches.size() == 0 || data.recentMatches[0] is map)
+      && (!('totalPlayTimeSec' in data) || (data.totalPlayTimeSec is number && data.totalPlayTimeSec >= 0))
+      && (!('totalCleanTaps' in data) || (data.totalCleanTaps is int && data.totalCleanTaps >= 0))
+      && (!('totalMistakes' in data) || (data.totalMistakes is int && data.totalMistakes >= 0))
+      && (!('highestSingleScore' in data) || (data.highestSingleScore is int && data.highestSingleScore >= 0))
+      && (!('claimedMilestones' in data) || (data.claimedMilestones is map && data.claimedMilestones.size() <= 10))
+      && (!('adaptiveProfile' in data) || (data.adaptiveProfile is map && data.adaptiveProfile.size() <= 20))
+      && (!('analytics' in data) || (data.analytics is map && data.analytics.size() <= 25))
+      && data.updatedAt == request.time;
+    }
+
+    function isValidMilestoneClaim(data) {
+      return data.keys().hasAll([
+        'uid',
+        'milestoneStage',
+        'highestStageCompleted',
+        'code',
+        'serverSignature',
+        'rewardTitle',
+        'bonusCoins',
+        'claimedAtMs',
+        'expiresAtMs',
+        'redeemed',
+        'createdAt'
+      ])
+      && data.keys().hasOnly([
+        'uid',
+        'milestoneStage',
+        'highestStageCompleted',
+        'code',
+        'serverSignature',
+        'rewardTitle',
+        'bonusCoins',
+        'claimedAtMs',
+        'expiresAtMs',
+        'redeemed',
+        'createdAt'
+      ])
+      && data.uid is string
+      && data.uid == request.auth.uid
+      && isValidId(data.uid)
+      && data.milestoneStage is int
+      && data.milestoneStage in [100, 500, 1000, 1500, 2000]
+      && data.highestStageCompleted is int
+      && data.highestStageCompleted >= data.milestoneStage
+      && data.highestStageCompleted <= 2000
+      && data.code is string
+      && data.code.size() >= 10
+      && data.code.size() <= 48
+      && data.serverSignature is string
+      && data.serverSignature.size() >= 16
+      && data.serverSignature.size() <= 128
+      && data.rewardTitle is string
+      && data.rewardTitle.size() >= 3
+      && data.rewardTitle.size() <= 120
+      && data.bonusCoins is int
+      && data.bonusCoins >= 0
+      && data.bonusCoins <= 50000
+      && data.claimedAtMs is int
+      && data.expiresAtMs is int
+      && data.expiresAtMs > data.claimedAtMs
+      && data.redeemed is bool
+      && data.createdAt == request.time;
+    }
+
+    function isValidStageSubmission(data) {
+      return data.keys().hasAll([
+        'uid',
+        'mode',
+        'stageId',
+        'stageName',
+        'won',
+        'score',
+        'awardedDelta',
+        'stars',
+        'timeSec',
+        'mistakes',
+        'arrowsCleared',
+        'totalArrows',
+        'maxCombo',
+        'bombsCollectedDelta',
+        'bombsUsedDelta',
+        'verificationDigest',
+        'createdAt'
+      ])
+      && data.keys().hasOnly([
+        'uid',
+        'mode',
+        'stageId',
+        'stageName',
+        'won',
+        'score',
+        'awardedDelta',
+        'stars',
+        'timeSec',
+        'mistakes',
+        'arrowsCleared',
+        'totalArrows',
+        'maxCombo',
+        'bombsCollectedDelta',
+        'bombsUsedDelta',
+        'verificationDigest',
+        'createdAt'
+      ])
+      && data.uid is string
+      && data.uid == request.auth.uid
+      && isValidId(data.uid)
+      && data.mode is string
+      && data.mode in ['stage', 'picture', 'free', 'daily']
+      && data.stageId is int
+      && data.stageId >= 0
+      && data.stageId <= 2000
+      && data.stageName is string
+      && data.stageName.size() >= 1
+      && data.stageName.size() <= 80
+      && data.won is bool
+      && data.totalArrows is int
+      && data.totalArrows >= 1
+      && data.totalArrows <= 400
+      && data.arrowsCleared is int
+      && data.arrowsCleared >= 0
+      && data.arrowsCleared <= data.totalArrows
+      && data.stars is int
+      && data.stars >= 0
+      && data.stars <= 3
+      && data.timeSec is number
+      && data.timeSec >= 0.1
+      && data.timeSec <= 3600
+      && data.mistakes is int
+      && data.mistakes >= 0
+      && data.mistakes <= 200
+      && data.maxCombo is int
+      && data.maxCombo >= 0
+      && data.maxCombo <= data.totalArrows
+      && data.score is int
+      && data.score >= 0
+      && data.score <= data.totalArrows * 1600 + 8000
+      && data.awardedDelta is int
+      && data.awardedDelta >= 0
+      && data.awardedDelta <= data.score
+      && data.bombsCollectedDelta is int
+      && data.bombsCollectedDelta >= 0
+      && data.bombsCollectedDelta <= 50
+      && data.bombsUsedDelta is int
+      && data.bombsUsedDelta >= 0
+      && data.bombsUsedDelta <= 50
+      && data.verificationDigest is string
+      && data.verificationDigest.size() >= 16
+      && data.verificationDigest.size() <= 128
+      && data.createdAt == request.time;
+    }
+
+    // 4. Collection Rules
+    match /test/connection {
+      allow get: if true;
+      allow list, write: if false;
+    }
+
+    match /players/{playerId} {
+      allow get: if isValidId(playerId);
+      allow list: if resource.data.totalScore >= 0 || resource.data.weeklyScore >= 0 || resource.data.monthlyScore >= 0;
+
+      allow create: if isOwner(playerId)
+        && isValidPlayerPublic(incoming())
+        && incoming().totalScore == 0
+        && incoming().weeklyScore == 0
+        && incoming().monthlyScore == 0
+        && incoming().gamesPlayed == 0
+        && incoming().gamesWon == 0
+        && incoming().highestStageCompleted == 0
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && incoming().scoreAchievedAt == request.time;
+
+      allow update: if isOwner(playerId)
+        && isValidPlayerPublic(incoming())
+        && incoming().uid == existing().uid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          // Action A: Edit profile name, avatar, bio, or provider link (cannot modify scores or stats)
+          (
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'displayName',
+              'displayNameLower',
+              'avatarUrl',
+              'bio',
+              'authProvider',
+              'updatedAt'
+            ])
+          )
+          ||
+          // Action B: Verified Game Run Submission (atomic batch with new immutable stageSubmissions doc)
+          (
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'level',
+              'rankTitle',
+              'totalScore',
+              'weeklyScore',
+              'monthlyScore',
+              'weekBucket',
+              'monthBucket',
+              'highestStageCompleted',
+              'totalSnakesCleared',
+              'highestCombo',
+              'totalBombsCollected',
+              'totalBombsUsed',
+              'gamesPlayed',
+              'gamesWon',
+              'bestCompletionTimeSec',
+              'achievementsCount',
+              'lastSubmissionId',
+              'scoreAchievedAt',
+              'updatedAt'
+            ])
+            && 'lastSubmissionId' in incoming()
+            && incoming().lastSubmissionId is string
+            && isValidId(incoming().lastSubmissionId)
+            && !exists(/databases/$(database)/documents/stageSubmissions/$(incoming().lastSubmissionId))
+            && existsAfter(/databases/$(database)/documents/stageSubmissions/$(incoming().lastSubmissionId))
+            && incoming().totalScore >= existing().totalScore
+            && (incoming().totalScore - existing().totalScore) <= 60000
+            && (incoming().weekBucket == existing().weekBucket
+              ? (incoming().weeklyScore >= existing().weeklyScore
+                && (incoming().weeklyScore - existing().weeklyScore) <= (incoming().totalScore - existing().totalScore))
+              : incoming().weeklyScore <= (incoming().totalScore - existing().totalScore))
+            && (incoming().monthBucket == existing().monthBucket
+              ? (incoming().monthlyScore >= existing().monthlyScore
+                && (incoming().monthlyScore - existing().monthlyScore) <= (incoming().totalScore - existing().totalScore))
+              : incoming().monthlyScore <= (incoming().totalScore - existing().totalScore))
+            && incoming().gamesPlayed == existing().gamesPlayed + 1
+            && incoming().gamesWon >= existing().gamesWon
+            && (incoming().gamesWon - existing().gamesWon) <= 1
+            && incoming().highestStageCompleted >= existing().highestStageCompleted
+            && incoming().totalSnakesCleared >= existing().totalSnakesCleared
+            && incoming().highestCombo >= existing().highestCombo
+            && incoming().totalBombsCollected >= existing().totalBombsCollected
+            && incoming().totalBombsUsed >= existing().totalBombsUsed
+            && (incoming().totalScore > existing().totalScore
+              ? incoming().scoreAchievedAt == request.time
+              : incoming().scoreAchievedAt == existing().scoreAchievedAt)
+          )
+        );
+
+      allow delete: if false;
+    }
+
+    match /usernames/{nameLower} {
+      allow get: if isValidNameKey(nameLower);
+      allow list: if false;
+      allow create: if isSignedIn()
+        && isValidNameKey(nameLower)
+        && isValidUsernameClaim(incoming())
+        && !exists(/databases/$(database)/documents/usernames/$(nameLower));
+      allow update: if isSignedIn()
+        && isValidNameKey(nameLower)
+        && isValidUsernameClaim(incoming())
+        && existing().uid == request.auth.uid
+        && incoming().uid == existing().uid
+        && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'updatedAt']);
+      allow delete: if isSignedIn()
+        && isValidNameKey(nameLower)
+        && existing().uid == request.auth.uid;
+    }
+
+    match /playerPrivate/{playerId} {
+      allow get: if isOwner(playerId);
+      allow list: if false;
+      allow create: if isOwner(playerId) && isValidPlayerPrivate(incoming());
+      allow update: if isOwner(playerId)
+        && isValidPlayerPrivate(incoming())
+        && incoming().uid == existing().uid;
+      allow delete: if false;
+    }
+
+    match /stageSubmissions/{submissionId} {
+      allow get: if isSignedIn() && isValidId(submissionId) && resource.data.uid == request.auth.uid;
+      allow list: if isSignedIn() && resource.data.uid == request.auth.uid;
+      allow create: if isSignedIn()
+        && isValidId(submissionId)
+        && isValidStageSubmission(incoming())
+        && !exists(/databases/$(database)/documents/stageSubmissions/$(submissionId));
+      allow update, delete: if false;
+    }
+
+    match /milestoneClaims/{claimId} {
+      allow get: if isSignedIn() && isValidId(claimId) && resource.data.uid == request.auth.uid;
+      allow list: if isSignedIn() && resource.data.uid == request.auth.uid;
+      allow create: if isSignedIn()
+        && isValidId(claimId)
+        && claimId == (request.auth.uid + '_m' + string(incoming().milestoneStage))
+        && isValidMilestoneClaim(incoming())
+        && !exists(/databases/$(database)/documents/milestoneClaims/$(claimId));
+      allow update, delete: if false;
+    }
+  }
+}
